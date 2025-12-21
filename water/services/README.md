@@ -27,6 +27,11 @@ Service de gestion des incidents liés à la qualité de l'eau.
 - **Dossier:** `incident-manager/`
 - **Documentation:** http://localhost:8003/docs
 
+### 4. Prediction Service (Port 8002)
+Service de prédiction de la qualité de l'eau utilisant des modèles de machine learning.
+- **Dossier:** `prediction/`
+- **Documentation:** http://localhost:8002/docs
+
 ## Lancer tous les services
 
 ### Avec Docker Compose
@@ -49,6 +54,10 @@ python main.py
 # Incident Manager Service
 cd services/incident-manager
 python main.py
+
+# Prediction Service
+cd services/prediction
+python main.py
 ```
 
 ### Individuellement (avec Docker)
@@ -68,6 +77,11 @@ docker run -p 8004:8004 citizen-notifier-service
 cd services/incident-manager
 docker build -t incident-manager-service .
 docker run -p 8003:8003 incident-manager-service
+
+# Prediction Service
+cd services/prediction
+docker build -t prediction-service .
+docker run -p 8002:8002 -v /chemin/vers/models:/app/models prediction-service
 ```
 
 ## Communication entre services
@@ -97,11 +111,32 @@ curl -X POST "http://localhost:8004/api/notifications/send" \
   -d '{"zone_name": "Zone 1", "message": "Attention: qualité d'eau non potable détectée", "notification_type": "alert"}'
 ```
 
+4. **Prédire la qualité de l'eau:**
+```bash
+curl -X POST "http://localhost:8002/api/predict" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "ph": 7.0,
+    "hardness": 200,
+    "solids": 20000,
+    "chloramines": 5,
+    "sulfate": 300,
+    "conductivity": 500,
+    "organic_carbon": 10,
+    "trihalomethanes": 80,
+    "turbidity": 2.5
+  }'
+```
+
 ## Architecture
 
 ```
 ┌─────────────────┐
 │  Data Simulation│  Port 8001
+└────────┬────────┘
+         │
+┌────────┴────────┐
+│   Prediction    │  Port 8002
 └────────┬────────┘
          │
 ┌────────┴────────┐
@@ -117,6 +152,7 @@ curl -X POST "http://localhost:8004/api/notifications/send" \
 
 Chaque service expose un endpoint `/health` pour vérifier son état:
 - http://localhost:8001/health
+- http://localhost:8002/health
 - http://localhost:8003/health
 - http://localhost:8004/health
 

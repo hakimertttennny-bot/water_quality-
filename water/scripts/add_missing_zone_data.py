@@ -2,7 +2,10 @@
 Script pour ajouter des données de qualité d'eau manquantes pour les zones
 qui existent mais n'ont pas encore de données
 """
-from database import WaterQualityDB
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from shared.database import WaterQualityDB
 import joblib
 import pandas as pd
 import os

@@ -4,7 +4,10 @@ pour différentes zones de Tetouan
 """
 import pandas as pd
 import numpy as np
-from database import WaterQualityDB
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from shared.database import WaterQualityDB
 import joblib
 import os
 

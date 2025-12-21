@@ -1,7 +1,10 @@
 """
 Database setup script - Run this to initialize the database
 """
-from database import WaterQualityDB
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from shared.database import WaterQualityDB
 
 def setup_database():
     """Initialize database and create tables"""

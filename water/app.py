@@ -22,9 +22,9 @@ except ImportError:
     PLOTLY_AVAILABLE = False
 
 
-if 'database' in sys.modules:
-    importlib.reload(sys.modules['database'])
-from database import WaterQualityDB
+if 'shared.database' in sys.modules:
+    importlib.reload(sys.modules['shared.database'])
+from shared.database import WaterQualityDB
 
 
 IMAGES_DIR = "images/regions"
@@ -53,7 +53,7 @@ def check_notification_service():
         return False
 
 def start_notification_service():
-    """Démarrer le service de notifications en arrière-plan"""
+    """Démarrer le service de notifications en arrière-plan (microservice)"""
     try:
         # Vérifier si le port est déjà utilisé
         if not check_port_available(NOTIFICATION_SERVICE_PORT):
@@ -64,25 +64,44 @@ def start_notification_service():
                 print(f"⚠️ Le port {NOTIFICATION_SERVICE_PORT} est utilisé par un autre processus")
                 return False
         
-        # Importer et démarrer le service
+        # Démarrer le microservice en arrière-plan
         try:
-            from citizen_notifier import start_service_in_background
-            thread = start_service_in_background(host="127.0.0.1", port=NOTIFICATION_SERVICE_PORT)
+            import subprocess
+            import sys
+            
+            # Chemin vers le microservice
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            service_path = os.path.join(script_dir, 'services', 'citizen-notifier', 'main.py')
+            
+            if not os.path.exists(service_path):
+                print(f"❌ Service non trouvé: {service_path}")
+                return False
+            
+            # Démarrer le service en arrière-plan
+            process = subprocess.Popen(
+                [sys.executable, service_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+            )
+            
             # Attendre un peu pour que le service démarre
-            time.sleep(1)
+            time.sleep(2)
             
             # Vérifier que le service a démarré
             if check_notification_service():
                 print(f"✅ Service de notifications démarré sur le port {NOTIFICATION_SERVICE_PORT}")
+                # Stocker le processus pour pouvoir l'arrêter plus tard
+                st.session_state['notification_service_process'] = process
                 return True
             else:
                 print(f"⚠️ Le service de notifications n'a pas pu démarrer correctement")
+                process.terminate()
                 return False
-        except ImportError as e:
-            print(f"❌ Impossible d'importer citizen_notifier: {e}")
-            return False
         except Exception as e:
             print(f"❌ Erreur lors du démarrage du service: {e}")
+            import traceback
+            traceback.print_exc()
             return False
     except Exception as e:
         print(f"❌ Erreur lors de la vérification du service: {e}")
@@ -106,7 +125,8 @@ st.set_page_config(
     page_title="Water Quality Prediction - Tetouan",
     page_icon=None,
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
+    menu_items=None  # Afficher le menu par défaut pour la sidebar
 )
 
 
@@ -126,9 +146,10 @@ st.markdown("""
     }
     
     /* Hide Streamlit default elements */
-    #MainMenu {visibility: hidden;}
+    /* Garder le header visible pour le bouton sidebar */
+    /* #MainMenu {visibility: hidden;} */
     footer {visibility: hidden;}
-    header {visibility: hidden;}
+    /* header {visibility: hidden;} */
     
     /* Sidebar Styling */
     section[data-testid="stSidebar"] {
@@ -566,9 +587,10 @@ st.markdown("""
     }
     
     /* Hide Streamlit default elements */
-    #MainMenu {visibility: hidden;}
+    /* Garder le header visible pour le bouton sidebar */
+    /* #MainMenu {visibility: hidden;} */
     footer {visibility: hidden;}
-    header {visibility: hidden;}
+    /* header {visibility: hidden;} */
     
     /* Custom scrollbar */
     ::-webkit-scrollbar {
@@ -705,10 +727,10 @@ def load_model():
 def init_database():
     """Initialize database connection (no cache to allow module reload)"""
     try:
-       
-        import database
-        importlib.reload(database)
-        from database import WaterQualityDB
+        # Importer depuis shared.database (nouvelle architecture)
+        import shared.database as database_module
+        importlib.reload(database_module)
+        from shared.database import WaterQualityDB
         
         db = WaterQualityDB()
         if db.connect():
@@ -717,22 +739,51 @@ def init_database():
         else:
             return None
     except Exception as e:
-      
+        # Afficher l'erreur pour le débogage
+        print(f"Erreur lors de l'initialisation de la base de données: {e}")
+        import traceback
+        traceback.print_exc()
         return None
 
 def get_database():
     """Get database connection with retry logic"""
     db = init_database()
     if db is None:
-        st.warning("Could not connect to database. Some features may be unavailable.")
-        with st.expander("Troubleshooting & Retry"):
+        # Mode dégradé - l'app peut fonctionner sans base de données
+        if 'db_warning_shown' not in st.session_state:
+            st.sidebar.warning("⚠️ Base de données non disponible")
+            st.session_state.db_warning_shown = True
+        
+        with st.sidebar.expander("🔧 Configuration Base de Données", expanded=False):
             st.markdown("""
-            **Solutions possibles:**
-            1. Vérifiez que MySQL/MariaDB est en cours d'exécution
-            2. Vérifiez le fichier `.env` avec vos identifiants MySQL
-            3. Testez la connexion avec: `python test_database_connection.py`
+            **Pour activer la base de données:**
+            
+            1. **Vérifiez que MySQL est démarré:**
+               ```powershell
+               net start MySQL80
+               ```
+            
+            2. **Créez/modifiez le fichier `.env` dans `water/`:**
+               ```
+               DB_HOST=localhost
+               DB_NAME=water_quality_db
+               DB_USER=root
+               DB_PASSWORD=votre_mot_de_passe
+               DB_PORT=3306
+               ```
+            
+            3. **Créez la base:**
+               ```bash
+               python scripts/setup_database.py
+               ```
+            
+            4. **Testez:**
+               ```bash
+               python scripts/test_database_connection.py
+               ```
             """)
-            if st.button("Réessayer la connexion"):
+            if st.button("🔄 Réessayer"):
+                st.session_state.pop('db_warning_shown', None)
                 st.rerun()
         return None
     return db
@@ -1126,15 +1177,7 @@ def main():
         user_login()
         return
     
-    if 'sidebar_toggled' not in st.session_state:
-        st.session_state.sidebar_toggled = False
-    
-    
-    col1, col2 = st.columns([0.05, 0.95])
-    with col1:
-        arrow_direction = "←" if st.session_state.sidebar_toggled else "→"
-        if st.button(arrow_direction, key="sidebar_toggle_btn", help="Ouvrir/Fermer la sidebar"):
-            st.session_state.sidebar_toggled = not st.session_state.sidebar_toggled
+    # La sidebar est gérée nativement par Streamlit - pas besoin de code complexe
   
     st.markdown("""
     <div class="custom-footer">
@@ -1151,225 +1194,9 @@ def main():
     """, unsafe_allow_html=True)
     
   
-    st.markdown("""
-    <script>
-    (function() {
-        'use strict';
-        
-        document.documentElement.style.scrollBehavior = 'smooth';
-        
-        // Fonction globale pour toggle sidebar
-        window.toggleSidebar = function() {
-            console.log('=== toggleSidebar called ===');
-            
-            // Chercher la sidebar
-            const sidebar = document.querySelector('section[data-testid="stSidebar"]');
-            if (!sidebar) {
-                console.log('Sidebar not found');
-                return;
-            }
-            
-            // Obtenir l'état actuel
-            const rect = sidebar.getBoundingClientRect();
-            const isVisible = rect.width > 0 && rect.left >= 0;
-            
-            console.log('Sidebar visible:', isVisible, 'Width:', rect.width, 'Left:', rect.left);
-            
-            // Chercher TOUS les boutons et essayer de trouver le toggle
-            const allButtons = Array.from(document.querySelectorAll('button'));
-            let toggleButton = null;
-            
-            // Chercher le bouton avec data-testid
-            toggleButton = document.querySelector('[data-testid="collapsedControl"]');
-            
-            // Si pas trouvé, chercher par position (petit bouton en haut à gauche)
-            if (!toggleButton) {
-                for (let btn of allButtons) {
-                    const btnRect = btn.getBoundingClientRect();
-                    if (btnRect.left < 100 && btnRect.top < 150 && btnRect.width < 80 && btnRect.height < 80) {
-                        const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
-                        const title = (btn.getAttribute('title') || '').toLowerCase();
-                        const className = (btn.className || '').toLowerCase();
-                        
-                        if (ariaLabel.includes('sidebar') || ariaLabel.includes('menu') ||
-                            title.includes('sidebar') || title.includes('menu') ||
-                            className.includes('collapsed') || className.includes('sidebar')) {
-                            toggleButton = btn;
-                            console.log('Found toggle button:', btn);
-                            break;
-                        }
-                    }
-                }
-            }
-            
-            // Si toujours pas trouvé, prendre le premier petit bouton en haut à gauche
-            if (!toggleButton) {
-                for (let btn of allButtons) {
-                    const btnRect = btn.getBoundingClientRect();
-                    if (btnRect.left < 50 && btnRect.top < 100 && btnRect.width < 50 && btnRect.height < 50) {
-                        toggleButton = btn;
-                        console.log('Found potential toggle by position:', btn);
-                        break;
-                    }
-                }
-            }
-            
-            // Cliquer sur le bouton trouvé
-            if (toggleButton) {
-                console.log('Clicking toggle button');
-                try {
-                    toggleButton.focus();
-                    toggleButton.click();
-                    // Essayer aussi avec dispatchEvent
-                    const clickEvent = new MouseEvent('click', {
-                        view: window,
-                        bubbles: true,
-                        cancelable: true
-                    });
-                    toggleButton.dispatchEvent(clickEvent);
-                } catch(e) {
-                    console.log('Error clicking:', e);
-                }
-            } else {
-                console.log('No toggle button found, using direct manipulation');
-                // Manipulation directe
-                if (isVisible) {
-                    sidebar.style.cssText = 'display: none !important; visibility: hidden !important; width: 0 !important;';
-                    const main = document.querySelector('.main');
-                    if (main) main.style.marginLeft = '0';
-                    const appView = document.querySelector('[data-testid="stAppViewContainer"]');
-                    if (appView) appView.style.marginLeft = '0';
-                } else {
-                    sidebar.style.cssText = 'display: block !important; visibility: visible !important; width: 21rem !important;';
-                    const main = document.querySelector('.main');
-                    if (main) main.style.marginLeft = '21rem';
-                    const appView = document.querySelector('[data-testid="stAppViewContainer"]');
-                    if (appView) appView.style.marginLeft = '21rem';
-                }
-            }
-            
-            setTimeout(updateArrowIcon, 300);
-        };
-        
-        // Fonction pour mettre à jour la direction de la flèche du bouton Streamlit
-        function updateArrowIcon() {
-            const sidebar = document.querySelector('section[data-testid="stSidebar"]');
-            if (!sidebar) return;
-            
-            const rect = sidebar.getBoundingClientRect();
-            const isVisible = rect.width > 0 && rect.left >= 0;
-            
-            // Chercher UNIQUEMENT le bouton avec notre listener (pour éviter les doublons)
-            const buttons = document.querySelectorAll('button[data-sidebar-listener="true"]');
-            if (buttons.length > 0) {
-                const btn = buttons[0]; // Prendre seulement le premier
-                if (isVisible) {
-                    btn.textContent = '←';
-                    btn.title = 'Fermer la sidebar';
-                } else {
-                    btn.textContent = '→';
-                    btn.title = 'Ouvrir la sidebar';
-                }
-            } else {
-                // Si pas encore configuré, chercher tous les boutons avec flèche
-                const allButtons = document.querySelectorAll('button');
-                for (let btn of allButtons) {
-                    const btnText = btn.textContent.trim();
-                    if (btnText === '→' || btnText === '←') {
-                        if (isVisible) {
-                            btn.textContent = '←';
-                            btn.title = 'Fermer la sidebar';
-                        } else {
-                            btn.textContent = '→';
-                            btn.title = 'Ouvrir la sidebar';
-                        }
-                        break; // Arrêter après le premier
-                    }
-                }
-            }
-        }
-        
-        window.updateArrowIcon = updateArrowIcon;
-        
-        // Écouter les clics sur le bouton Streamlit et toggle la sidebar
-        function setupStreamlitButton() {
-            // Chercher UNIQUEMENT le premier bouton avec une flèche qui n'a pas encore de listener
-            const buttons = document.querySelectorAll('button');
-            for (let btn of buttons) {
-                const btnText = btn.textContent.trim();
-                // Chercher le bouton avec la flèche ET qui n'a pas déjà de listener
-                if ((btnText === '→' || btnText === '←') && !btn.hasAttribute('data-sidebar-listener')) {
-                    btn.setAttribute('data-sidebar-listener', 'true');
-                    btn.addEventListener('click', function(e) {
-                        // Attendre que Streamlit traite le clic, puis toggle la sidebar
-                        setTimeout(function() {
-                            window.toggleSidebar();
-                        }, 150);
-                    });
-                    console.log('Streamlit button configured (single instance)');
-                    break; // Arrêter après avoir configuré le premier bouton
-                }
-            }
-        }
-        
-        // Initialiser
-        function init() {
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', function() {
-                    setTimeout(function() {
-                        setupStreamlitButton();
-                        updateArrowIcon();
-                    }, 500);
-                });
-            } else {
-                setTimeout(function() {
-                    setupStreamlitButton();
-                    updateArrowIcon();
-                }, 500);
-            }
-        }
-        
-        init();
-        
-        // Re-setup périodiquement pour les reruns Streamlit (moins souvent pour éviter les doublons)
-        let setupInterval = setInterval(function() {
-            setupStreamlitButton();
-            updateArrowIcon();
-        }, 2000);
-        
-        // Observer pour détecter les nouveaux boutons après rerun (mais seulement si nécessaire)
-        let lastButtonCount = 0;
-        const observer = new MutationObserver(function(mutations) {
-            // Vérifier si un nouveau bouton a été ajouté
-            const currentButtons = document.querySelectorAll('button[data-sidebar-listener="true"]');
-            if (currentButtons.length === 0) {
-                // Pas de bouton configuré, essayer de le configurer
-                setTimeout(function() {
-                    setupStreamlitButton();
-                    updateArrowIcon();
-                }, 300);
-            } else {
-                // Bouton déjà configuré, juste mettre à jour l'icône
-                updateArrowIcon();
-            }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-        
-        // Animations
-        const style = document.createElement('style');
-        style.textContent = `
-            @keyframes fadeIn {
-                from { opacity: 0; transform: translateY(20px); }
-                to { opacity: 1; transform: translateY(0); }
-            }
-            .main .block-container > div {
-                animation: fadeIn 0.5s ease-out;
-            }
-        `;
-        document.head.appendChild(style);
-    })();
-    </script>
-    """, unsafe_allow_html=True)
+    # Sidebar simplifiée - Streamlit gère nativement l'ouverture/fermeture
+    # Le bouton hamburger (☰) en haut à gauche permet d'ouvrir/fermer la sidebar
+    # Pas besoin de code JavaScript complexe - Streamlit le fait automatiquement
     
     model_result = load_model()
     model, scaler, imputer, feature_selector, selected_features, error_info = model_result
@@ -1973,8 +1800,8 @@ def main():
         
         # Importer le module de simulation
         try:
-            import simulate
-            importlib.reload(simulate)
+            import shared.simulate as simulate
+            importlib.reload(shared.simulate)
         except ImportError:
             st.error("Le module simulate.py n'est pas disponible.")
             st.stop()
@@ -2344,7 +2171,18 @@ def main():
                 else:
                     st.warning("Le service de notifications n'est pas disponible.")
             except requests.exceptions.RequestException:
-                st.warning("Le service de notifications n'est pas démarré. Démarrez-le avec: `python citizen_notifier.py`")
+                st.warning("Le service de notifications n'est pas démarré.")
+                st.info("""
+                **Pour démarrer le service:**
+                
+                1. **Manuellement:**
+                   ```bash
+                   cd services/citizen-notifier
+                   python main.py
+                   ```
+                
+                2. **Ou utilisez le bouton "Réessayer" ci-dessous**
+                """)
         except ImportError:
             st.warning("La bibliothèque 'requests' n'est pas installée. Installez-la avec: `pip install requests`")
     

@@ -1,7 +1,10 @@
 """
 Script to add image_path column to existing database
 """
-from database import WaterQualityDB
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from shared.database import WaterQualityDB
 from mysql.connector import Error
 
 def update_database():
