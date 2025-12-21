@@ -1,0 +1,93 @@
+version: '3.8'
+
+services:
+  # Service MySQL pour la base de données
+  mysql:
+    image: mysql:8.0
+    container_name: water_quality_mysql
+    restart: unless-stopped
+    environment:
+      - MYSQL_ROOT_PASSWORD=rootpassword
+      - MYSQL_DATABASE=water_quality_db
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - water_quality_network
+
+  # Microservice: Data Simulation Service
+  data-simulation:
+    build:
+      context: ./services/data-simulation
+      dockerfile: Dockerfile
+    container_name: data-simulation-service
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - PORT=8001
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Citizen Notifier Service
+  citizen-notifier:
+    build:
+      context: ./services/citizen-notifier
+      dockerfile: Dockerfile
+    container_name: citizen-notifier-service
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    environment:
+      - PORT=8004
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Incident Manager Service
+  incident-manager:
+    build:
+      context: ./services/incident-manager
+      dockerfile: Dockerfile
+    container_name: incident-manager-service
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      - PORT=8003
+    volumes:
+      - incident_reports:/app/incident_reports
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  mysql_data:
+  incident_reports:
+
+networks:
+  water_quality_network:
+    driver: bridge
+

@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Streamlit
+# .streamlit/  # Commenté pour inclure la configuration Streamlit
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Git
+.git/
+.gitignore
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose.yml
+
+# Documentation
+*.md
+README*
+
+# Logs
+*.log
+
+# CatBoost temporary files
+catboost_info/
+*.tsv
+
+# CSV files - Exclure les gros fichiers CSV (ils seront montés via volumes)
+*.csv
+
+# Images - Exclure les images (elles seront montées via volumes)
+images/
+
+# Fichiers de documentation et scripts non essentiels
+*.md
+DOCKER_*.md
+QUICK_START.md
+build-and-push.*
+docker-compose.hub.yml
+
+# Fichiers de développement
+analyze_feature_importance.py
+clean_data.py
+clear_streamlit_cache.py
+train_model*.py
+update_database_for_images.py
+run_app.py
+start_api.py
+api.py
+
+
