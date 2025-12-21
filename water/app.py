@@ -15,16 +15,26 @@ from PIL import Image
 import requests
 import threading
 import socket
+
+# Ajouter le répertoire parent au PYTHONPATH pour les imports
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+
 try:
     import plotly.express as px
     PLOTLY_AVAILABLE = True
 except ImportError:
     PLOTLY_AVAILABLE = False
 
-
-if 'shared.database' in sys.modules:
-    importlib.reload(sys.modules['shared.database'])
-from shared.database import WaterQualityDB
+# Imports depuis shared
+try:
+    if 'shared.database' in sys.modules:
+        importlib.reload(sys.modules['shared.database'])
+    from shared.database import WaterQualityDB
+except ImportError as e:
+    st.error(f"Erreur lors de l'import de shared.database: {e}")
+    WaterQualityDB = None
 
 
 IMAGES_DIR = "images/regions"
@@ -881,13 +891,17 @@ def predict_water_quality(features, model, scaler, imputer, feature_selector=Non
     
     return int(prediction), confidence
 
+# Authentification supprimée - sera gérée par Clerk
+# Les fonctions suivantes sont conservées pour compatibilité future avec Clerk
 def check_user_login():
-    """Vérifier si l'utilisateur est connecté"""
-    return st.session_state.get('user_logged_in', False)
+    """Vérifier si l'utilisateur est connecté (Clerk)"""
+    # TODO: Intégrer Clerk ici
+    return True  # Accès libre pour l'instant
 
 def check_admin_login():
-    """Vérifier si l'utilisateur est connecté en tant qu'admin"""
-    return st.session_state.get('admin_logged_in', False)
+    """Vérifier si l'utilisateur est admin (Clerk)"""
+    # TODO: Intégrer Clerk ici
+    return True  # Accès libre pour l'instant
 
 def send_notification(zone_name, prediction, confidence, water_quality_status=None):
     """Envoyer une notification au service de notifications"""
@@ -1098,84 +1112,12 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
     
     return None
 
-def user_login():
-    """Page de connexion obligatoire"""
-    st.markdown('<h1 class="page-header">Authentification Requise</h1>', unsafe_allow_html=True)
-    
-    st.markdown("""
-    <div class="info-box">
-        <p style="margin: 0; font-size: 1.05rem; line-height: 1.6;">
-            <strong>Accès au Système</strong><br>
-            Veuillez vous connecter pour accéder au système de prédiction de qualité d'eau 
-            dans la région de Tétouan.
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-
-    with st.form("login_form"):
-        st.markdown("### Informations de connexion")
-        email = st.text_input("Email", placeholder="admin@gmail.com")
-        password = st.text_input("Mot de passe", type="password", placeholder="Entrez votre mot de passe")
-        
-        submit_button = st.form_submit_button("Se connecter", use_container_width=True)
-        
-        if submit_button:
-            # Authentification utilisateur standard
-            if email == "admin@gmail.com" and password == "admin123":
-                st.session_state['user_logged_in'] = True
-                st.session_state['admin_logged_in'] = True
-                st.session_state['admin_email'] = email
-                st.session_state['current_page'] = "Home"
-                st.success("Connexion réussie! Redirection...")
-                st.rerun()
-            else:
-                st.error("Email ou mot de passe incorrect.")
-
-def admin_login():
-    """Page de connexion admin (pour changement de compte)"""
-    st.markdown('<h1 class="section-header">Connexion Administrateur</h1>', unsafe_allow_html=True)
-    
-    st.markdown("""
-    <div class="info-box">
-        <p style="margin: 0; font-size: 1.05rem; line-height: 1.6;">
-            <strong>Accès Administrateur</strong><br>
-            Connectez-vous pour ajouter de nouvelles zones et leurs données de qualité d'eau 
-            dans la région de Tétouan.
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-
-    with st.form("admin_login_form"):
-        st.markdown("### Informations de connexion")
-        email = st.text_input("Email", placeholder="admin@gmail.com")
-        password = st.text_input("Mot de passe", type="password", placeholder="Entrez votre mot de passe")
-        
-        submit_button = st.form_submit_button("Se connecter", use_container_width=True)
-        
-        if submit_button:
-          
-            if email == "admin@gmail.com" and password == "admin123":
-                st.session_state['admin_logged_in'] = True
-                st.session_state['user_logged_in'] = True
-                st.session_state['admin_email'] = email
-                st.success("Connexion réussie! Redirection...")
-                st.rerun()
-            else:
-                st.error("Email ou mot de passe incorrect.")
-    
-  
-    if st.button("Retour à l'accueil"):
-        st.session_state['admin_logged_in'] = False
-        st.rerun()
+# Fonctions d'authentification supprimées - sera géré par Clerk
+# TODO: Intégrer Clerk pour l'authentification
 
 def main():
-    # Vérifier l'authentification au début - OBLIGATOIRE
-    if not check_user_login():
-        # Afficher uniquement la page de connexion
-        user_login()
-        return
+    # Authentification supprimée - sera gérée par Clerk
+    # TODO: Intégrer Clerk ici pour l'authentification
     
     # La sidebar est gérée nativement par Streamlit - pas besoin de code complexe
   
@@ -1282,26 +1224,10 @@ def main():
     </div>
     """, unsafe_allow_html=True)
     
-    # Vérifier si admin est connecté
-    admin_logged_in = check_admin_login()
-    user_logged_in = check_user_login()
-    
-    # Afficher le statut utilisateur connecté
-    if user_logged_in:
-        status_text = "Admin Connecté" if admin_logged_in else "Utilisateur Connecté"
-        st.sidebar.markdown(f"""
-        <div style="background: linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid #2d8659;">
-            <p style="color: #2d8659; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">{status_text}</p>
-            <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{st.session_state.get('admin_email', 'admin@gmail.com')}</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        if st.sidebar.button("Déconnexion", use_container_width=True, type="secondary"):
-            st.session_state['admin_logged_in'] = False
-            st.session_state['user_logged_in'] = False
-            st.session_state.pop('admin_email', None)
-            st.session_state['current_page'] = "Login"
-            st.rerun()
+    # Authentification supprimée - sera gérée par Clerk
+    # TODO: Afficher le statut utilisateur depuis Clerk
+    # admin_logged_in = check_admin_login()  # Sera remplacé par Clerk
+    # user_logged_in = check_user_login()    # Sera remplacé par Clerk
     
     # Afficher le statut du service de notifications
     notification_status = check_notification_service()
@@ -1320,19 +1246,31 @@ def main():
             st.markdown("""
             **Le service de notifications n'est pas accessible.**
             
-            Vérifiez que :
-            - Le service est démarré (port 8004)
-            - Le chemin vers le service est correct
-            - Aucun autre processus n'utilise le port 8004
+            **Pour démarrer le service:**
             
-            Le service devrait démarrer automatiquement au lancement de l'application.
+            1. **Manuellement (recommandé):**
+               ```bash
+               cd services/citizen-notifier
+               python main.py
+               ```
+            
+            2. **Ou utilisez le bouton "Démarrer le service" ci-dessous**
+            
+            **Vérifiez que :**
+            - Le port 8004 n'est pas utilisé par un autre processus
+            - Les dépendances sont installées (fastapi, uvicorn)
             """)
-            if st.button("Réessayer la connexion", key="retry_notification_service"):
-                if start_notification_service():
-                    st.success("Service démarré avec succès!")
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("🔄 Réessayer", key="retry_notification_check"):
                     st.rerun()
-                else:
-                    st.error("Impossible de démarrer le service. Vérifiez les logs.")
+            with col2:
+                if st.button("🚀 Démarrer", key="start_notification_service"):
+                    if start_notification_service():
+                        st.success("Service démarré!")
+                        st.rerun()
+                    else:
+                        st.error("Impossible de démarrer. Démarrez manuellement.")
     
     
     # Initialiser la page dans session_state si elle n'existe pas
@@ -1368,10 +1306,10 @@ def main():
         st.session_state['current_page'] = "Incidents"
         st.rerun()
     
-    if admin_logged_in:
-        if st.sidebar.button("Administration", use_container_width=True, key="nav_admin", type="primary" if st.session_state.get('current_page') == "Admin" else "secondary"):
-            st.session_state['current_page'] = "Admin"
-            st.rerun()
+    # Bouton Administration - accessible à tous pour l'instant (sera restreint avec Clerk)
+    if st.sidebar.button("Administration", use_container_width=True, key="nav_admin", type="primary" if st.session_state.get('current_page') == "Admin" else "secondary"):
+        st.session_state['current_page'] = "Admin"
+        st.rerun()
     
     # Récupérer la page actuelle
     page = st.session_state.get('current_page', "Home")
@@ -1800,10 +1738,29 @@ def main():
         
         # Importer le module de simulation
         try:
-            import shared.simulate as simulate
-            importlib.reload(shared.simulate)
-        except ImportError:
-            st.error("Le module simulate.py n'est pas disponible.")
+            # Ajouter le chemin parent au PYTHONPATH si nécessaire
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            
+            # Importer simulate depuis shared
+            from shared import simulate
+            # Recharger le module si nécessaire
+            if 'shared.simulate' in sys.modules:
+                importlib.reload(sys.modules['shared.simulate'])
+            else:
+                importlib.reload(simulate)
+        except ImportError as e:
+            st.error(f"Le module simulate.py n'est pas disponible: {e}")
+            import traceback
+            with st.expander("Détails de l'erreur"):
+                st.code(traceback.format_exc())
+            st.stop()
+        except Exception as e:
+            st.error(f"Erreur lors du chargement du module simulate: {e}")
+            import traceback
+            with st.expander("Détails de l'erreur"):
+                st.code(traceback.format_exc())
             st.stop()
         
         # Sidebar pour simulation (comme WaterSense-main)
@@ -2313,12 +2270,11 @@ def main():
                                     st.error("Zone non trouvée.")
     
     elif page == "Admin":
-        if not admin_logged_in:
-            st.warning("Vous devez être connecté en tant qu'administrateur pour accéder à cette page.")
-            if st.button("Retour à l'accueil"):
-                st.session_state['current_page'] = "Home"
-                st.rerun()
-        else:
+        # TODO: Vérifier les permissions avec Clerk
+        # if not admin_logged_in:
+        #     st.warning("Vous devez être connecté en tant qu'administrateur pour accéder à cette page.")
+        #     return
+        
             st.markdown('<h1 class="page-header">Administration</h1>', unsafe_allow_html=True)
             
             # Onglets pour différentes fonctionnalités admin
