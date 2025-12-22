@@ -281,6 +281,29 @@ class WaterQualityDB:
             print(f" Error getting all records: {e}")
             return pd.DataFrame()
     
+    def get_overall_statistics(self):
+        """Get overall statistics for all records"""
+        try:
+            query = """
+            SELECT 
+                COUNT(*) as total_records,
+                COUNT(DISTINCT zone_id) as total_zones,
+                SUM(CASE WHEN predicted_potability = 1 THEN 1 ELSE 0 END) as potable_count,
+                SUM(CASE WHEN predicted_potability = 0 THEN 1 ELSE 0 END) as non_potable_count,
+                AVG(predicted_potability) as avg_potability,
+                AVG(prediction_confidence) as avg_confidence,
+                AVG(ph) as avg_ph,
+                AVG(hardness) as avg_hardness,
+                AVG(turbidity) as avg_turbidity,
+                COUNT(DISTINCT DATE(recorded_at)) as days_monitored
+            FROM water_quality_records
+            """
+            df = pd.read_sql(query, self.connection)
+            return df.iloc[0].to_dict() if not df.empty else {}
+        except Error as e:
+            print(f" Error getting overall statistics: {e}")
+            return {}
+    
     def get_zone_statistics(self, zone_id):
         """Get statistics for a zone"""
         try:

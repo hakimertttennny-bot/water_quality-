@@ -20,20 +20,15 @@ RUN pip install --no-cache-dir -r requirements.txt && \
 
 # Copier uniquement les fichiers nécessaires pour l'application
 COPY app.py .
-COPY database.py .
-COPY populate_database.py .
-COPY setup_database.py .
-COPY add_missing_zone_data.py .
-COPY model_wrappers.py .
+
+# Copier le répertoire shared (contient database.py, model_wrappers.py, simulate.py)
+COPY shared/ ./shared/
 
 # Copier les modèles (nécessaires pour l'application)
 COPY models/ ./models/
 
 # Créer les répertoires nécessaires
 RUN mkdir -p images/regions .streamlit
-
-# Copier la configuration Streamlit (si elle existe)
-COPY .streamlit/ ./.streamlit/
 
 # Exposer le port Streamlit (par défaut 8501)
 EXPOSE 8501

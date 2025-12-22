@@ -42,7 +42,21 @@ os.makedirs(IMAGES_DIR, exist_ok=True)
 
 # Configuration du service de notifications
 NOTIFICATION_SERVICE_PORT = 8004
-NOTIFICATION_SERVICE_URL = f"http://localhost:{NOTIFICATION_SERVICE_PORT}"
+# Détecter si on est dans Docker et utiliser le nom du service Docker
+NOTIFICATION_SERVICE_HOST = os.getenv("NOTIFICATION_SERVICE_HOST", "localhost")
+NOTIFICATION_SERVICE_URL = f"http://{NOTIFICATION_SERVICE_HOST}:{NOTIFICATION_SERVICE_PORT}"
+
+# Configuration du service Clerk Auth
+CLERK_AUTH_SERVICE_HOST = os.getenv("CLERK_AUTH_SERVICE_HOST", "localhost")
+CLERK_AUTH_SERVICE_URL = f"http://{CLERK_AUTH_SERVICE_HOST}:8005"
+
+# Configuration du service Data Simulation
+DATA_SIMULATION_SERVICE_HOST = os.getenv("DATA_SIMULATION_SERVICE_HOST", "localhost")
+DATA_SIMULATION_SERVICE_URL = f"http://{DATA_SIMULATION_SERVICE_HOST}:8001"
+
+# Configuration du service Incident Manager
+INCIDENT_MANAGER_SERVICE_HOST = os.getenv("INCIDENT_MANAGER_SERVICE_HOST", "localhost")
+INCIDENT_MANAGER_SERVICE_URL = f"http://{INCIDENT_MANAGER_SERVICE_HOST}:8003"
 
 def check_port_available(port):
     """Vérifier si un port est disponible"""
@@ -58,6 +72,22 @@ def check_notification_service():
     """Vérifier si le service de notifications est accessible"""
     try:
         response = requests.get(f"{NOTIFICATION_SERVICE_URL}/health", timeout=2)
+        return response.status_code == 200
+    except:
+        return False
+
+def check_data_simulation_service():
+    """Vérifier si le service de simulation de données est accessible"""
+    try:
+        response = requests.get(f"{DATA_SIMULATION_SERVICE_URL}/health", timeout=2)
+        return response.status_code == 200
+    except:
+        return False
+
+def check_incident_manager_service():
+    """Vérifier si le service de gestion d'incidents est accessible"""
+    try:
+        response = requests.get(f"{INCIDENT_MANAGER_SERVICE_URL}/health", timeout=2)
         return response.status_code == 200
     except:
         return False
@@ -761,7 +791,7 @@ def get_database():
     if db is None:
         # Mode dégradé - l'app peut fonctionner sans base de données
         if 'db_warning_shown' not in st.session_state:
-            st.sidebar.warning("⚠️ Base de données non disponible")
+            st.sidebar.warning("Base de données non disponible")
             st.session_state.db_warning_shown = True
         
         with st.sidebar.expander("🔧 Configuration Base de Données", expanded=False):
@@ -792,7 +822,7 @@ def get_database():
                python scripts/test_database_connection.py
                ```
             """)
-            if st.button("🔄 Réessayer"):
+            if st.button("Réessayer"):
                 st.session_state.pop('db_warning_shown', None)
                 st.rerun()
         return None
@@ -891,17 +921,61 @@ def predict_water_quality(features, model, scaler, imputer, feature_selector=Non
     
     return int(prediction), confidence
 
-# Authentification supprimée - sera gérée par Clerk
-# Les fonctions suivantes sont conservées pour compatibilité future avec Clerk
+# Fonctions d'authentification Clerk
+def verify_clerk_token(token):
+    """Vérifier le token Clerk avec le microservice"""
+    try:
+        # Vérifier d'abord que le service est disponible
+        health_response = requests.get(f"{CLERK_AUTH_SERVICE_URL}/health", timeout=2)
+        if health_response.status_code != 200:
+            st.error("Le service d'authentification Clerk n'est pas disponible.")
+            return False, None
+        
+        health_data = health_response.json()
+        if not health_data.get('clerk_configured', False):
+            st.error("Clerk n'est pas configuré. Vérifiez les clés dans le fichier .env")
+            st.info("Assurez-vous que CLERK_SECRET_KEY et CLERK_PUBLISHABLE_KEY sont présentes dans water/.env")
+            return False, None
+        
+        response = requests.post(
+            f"{CLERK_AUTH_SERVICE_URL}/api/auth/verify-token",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10
+        )
+        
+        if response.status_code == 200:
+            data = response.json()
+            return data.get('valid', False), data.get('user', None)
+        else:
+            error_detail = response.json().get('detail', 'Erreur inconnue')
+            st.warning(f"Erreur de vérification: {error_detail}")
+            return False, None
+    except requests.exceptions.ConnectionError:
+        st.error(f"Impossible de se connecter au service Clerk Auth ({CLERK_AUTH_SERVICE_URL})")
+        st.info("Vérifiez que le service est démarré: cd water/services/clerk-auth && python main.py")
+        return False, None
+    except requests.exceptions.Timeout:
+        st.error("⏱️ Timeout lors de la vérification du token. Le service Clerk Auth est peut-être surchargé.")
+        return False, None
+    except Exception as e:
+        st.error(f"Erreur lors de la vérification du token Clerk: {e}")
+        return False, None
+
 def check_user_login():
     """Vérifier si l'utilisateur est connecté (Clerk)"""
-    # TODO: Intégrer Clerk ici
-    return True  # Accès libre pour l'instant
+    if 'clerk_user' in st.session_state:
+        return st.session_state['clerk_user'] is not None
+    return False
 
 def check_admin_login():
     """Vérifier si l'utilisateur est admin (Clerk)"""
-    # TODO: Intégrer Clerk ici
-    return True  # Accès libre pour l'instant
+    if 'clerk_user' in st.session_state:
+        user = st.session_state.get('clerk_user')
+        if user:
+            # Vérifier si l'utilisateur a le rôle admin dans les métadonnées
+            public_metadata = user.get('public_metadata', {}) or {}
+            return public_metadata.get('role') == 'admin' or public_metadata.get('is_admin', False)
+    return False
 
 def send_notification(zone_name, prediction, confidence, water_quality_status=None):
     """Envoyer une notification au service de notifications"""
@@ -938,14 +1012,54 @@ def send_notification(zone_name, prediction, confidence, water_quality_status=No
         print(f"⚠️ Erreur lors de l'envoi de la notification: {e}")
         return False
 
-def generate_random_water_quality_values(include_anomaly=False):
-    """Générer des valeurs aléatoires de qualité d'eau, similaire à WaterSense-main"""
+def simulate_water_data_via_service(include_anomaly=False, zone_name=None):
+    """
+    Simuler des données de qualité d'eau via le service Data Simulation
+    Fallback sur la méthode locale si le service n'est pas disponible
+    """
+    # Essayer d'utiliser le service Data Simulation d'abord
+    if check_data_simulation_service():
+        try:
+            payload = {
+                "include_anomaly": include_anomaly,
+                "zone_name": zone_name
+            }
+            
+            response = requests.post(
+                f"{DATA_SIMULATION_SERVICE_URL}/api/simulate",
+                json=payload,
+                timeout=5
+            )
+            
+            if response.status_code == 200:
+                result = response.json()
+                data = result.get('data', {})
+                # Convertir en format attendu par le reste du code
+                water_data = {
+                    'ph': data.get('ph', 7.0),
+                    'Hardness': data.get('Hardness', 200.0),
+                    'Solids': data.get('Solids', 20000.0),
+                    'Chloramines': data.get('Chloramines', 7.0),
+                    'Sulfate': data.get('Sulfate', 300.0),
+                    'Conductivity': data.get('Conductivity', 400.0),
+                    'Organic_carbon': data.get('Organic_carbon', 12.0),
+                    'Trihalomethanes': data.get('Trihalomethanes', 60.0),
+                    'Turbidity': data.get('Turbidity', 4.0)
+                }
+                print(f"✅ Données simulées via Data Simulation Service")
+                return water_data
+            else:
+                print(f"⚠️ Erreur Data Simulation Service: {response.status_code}")
+                raise Exception("Service returned error")
+        except Exception as e:
+            print(f"⚠️ Erreur avec Data Simulation Service, fallback local: {e}")
+            # Fallback sur la méthode locale
+            pass
     
-    # Probabilité d'anomalie (20% par défaut)
+    # Fallback: méthode locale (ancienne)
     is_anomaly = random.random() < 0.2 if not include_anomaly else include_anomaly
     
     if is_anomaly:
-        # Valeurs pour eau non potable
         values = {
             'ph': round(random.uniform(4.0, 6.0) if random.random() < 0.5 else random.uniform(8.5, 10.0), 2),
             'Hardness': round(random.uniform(250.0, 500.0), 1),
@@ -958,7 +1072,6 @@ def generate_random_water_quality_values(include_anomaly=False):
             'Turbidity': round(random.uniform(5.0, 10.0), 2)
         }
     else:
-        # Valeurs pour eau potable normale
         values = {
             'ph': round(random.uniform(6.5, 8.5), 2),
             'Hardness': round(random.uniform(100.0, 200.0), 1),
@@ -972,6 +1085,51 @@ def generate_random_water_quality_values(include_anomaly=False):
         }
     
     return values
+
+def get_simulated_data_history(limit=100, zone_name=None):
+    """
+    Récupérer l'historique des données simulées via le service Data Simulation
+    Fallback sur shared.simulate si le service n'est pas disponible
+    """
+    if check_data_simulation_service():
+        try:
+            params = {"limit": limit}
+            if zone_name:
+                params["zone_name"] = zone_name
+            
+            response = requests.get(
+                f"{DATA_SIMULATION_SERVICE_URL}/api/data",
+                params=params,
+                timeout=5
+            )
+            
+            if response.status_code == 200:
+                data_list = response.json()
+                # Convertir en format attendu
+                result = []
+                for item in data_list:
+                    result.append({
+                        'ph': item.get('ph', 7.0),
+                        'Hardness': item.get('Hardness', 200.0),
+                        'Solids': item.get('Solids', 20000.0),
+                        'Chloramines': item.get('Chloramines', 7.0),
+                        'Sulfate': item.get('Sulfate', 300.0),
+                        'Conductivity': item.get('Conductivity', 400.0),
+                        'Organic_carbon': item.get('Organic_carbon', 12.0),
+                        'Trihalomethanes': item.get('Trihalomethanes', 60.0),
+                        'Turbidity': item.get('Turbidity', 4.0),
+                        'timestamp': item.get('timestamp', datetime.now().isoformat())
+                    })
+                return result
+        except Exception as e:
+            print(f"⚠️ Erreur récupération historique via service: {e}")
+    
+    # Fallback sur shared.simulate
+    try:
+        from shared import simulate
+        return simulate.get_data_store(limit=limit)
+    except:
+        return []
 
 def detect_and_report_incident(db, zone_id, zone_name, features, prediction, confidence):
     """Détecter automatiquement un incident si la qualité de l'eau est mauvaise ou si des paramètres sont hors normes"""
@@ -1042,39 +1200,65 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
         print(f"🔍 DEBUG detect_and_report_incident: zone_id={zone_id}, zone_name={zone_name}, is_non_potable={is_non_potable}, critical_issues={len(critical_issues)}, severity={severity}")
         print(f"🔍 DEBUG: description={description[:100]}...")
         
-        # Créer l'incident directement (pour permettre plusieurs incidents lors des simulations)
-        # Note: Pour éviter trop de doublons, on pourrait ajouter une vérification temporelle si nécessaire
-        # Mais pour les tests de simulation, on permet la création de plusieurs incidents
-        if not hasattr(db, 'report_incident'):
-            error_msg = f"❌ Erreur: db.report_incident n'existe pas"
-            print(error_msg)
-            return None
+        # Essayer d'utiliser le service Incident Manager d'abord, sinon fallback sur DB
+        incident_id = None
         
-        if zone_id is None:
-            error_msg = f"❌ Erreur: zone_id est None"
-            print(error_msg)
-            return None
-        
-        # Vérifier la connexion à la base de données
-        if db.connection is None or not db.connection.is_connected():
-            print(f"⚠️ Connexion DB non disponible, tentative de reconnexion...")
-            if not db.connect():
-                error_msg = f"❌ Erreur: Impossible de se connecter à la base de données"
-                print(error_msg)
+        # Vérifier si le service Incident Manager est disponible
+        if check_incident_manager_service():
+            try:
+                # Utiliser le microservice Incident Manager
+                payload = {
+                    "zone_id": int(zone_id) if zone_id is not None else None,
+                    "zone_name": zone_name,
+                    "description": description,
+                    "severity": severity,
+                    "location": None
+                }
+                
+                response = requests.post(
+                    f"{INCIDENT_MANAGER_SERVICE_URL}/api/incidents",
+                    json=payload,
+                    timeout=5
+                )
+                
+                if response.status_code == 200:
+                    incident_data = response.json()
+                    incident_id = incident_data.get('incident_id')
+                    print(f"✅ Incident créé via Incident Manager Service (ID: {incident_id})")
+                else:
+                    print(f"⚠️ Erreur Incident Manager Service: {response.status_code}")
+                    # Fallback sur DB
+                    raise Exception("Service returned error")
+            except Exception as e:
+                print(f"⚠️ Erreur avec Incident Manager Service, fallback sur DB: {e}")
+                # Fallback sur la base de données
+                if db and hasattr(db, 'report_incident'):
+                    try:
+                        zone_id_int = int(zone_id) if zone_id is not None else None
+                        incident_id = db.report_incident(zone_id_int, description, severity)
+                        print(f"✅ Incident créé via DB (fallback) (ID: {incident_id})")
+                    except Exception as db_error:
+                        print(f"❌ Erreur DB fallback: {db_error}")
+                        return None
+                else:
+                    return None
+        else:
+            # Service non disponible, utiliser DB directement
+            print(f"⚠️ Service Incident Manager non disponible, utilisation de la DB")
+            if db and hasattr(db, 'report_incident'):
+                try:
+                    zone_id_int = int(zone_id) if zone_id is not None else None
+                    incident_id = db.report_incident(zone_id_int, description, severity)
+                    print(f"✅ Incident créé via DB (ID: {incident_id})")
+                except Exception as e:
+                    error_msg = f"❌ Erreur lors de l'appel à db.report_incident: {e}"
+                    print(error_msg)
+                    import traceback
+                    print(traceback.format_exc())
+                    return None
+            else:
+                print(f"❌ DB.report_incident non disponible")
                 return None
-        
-        try:
-            # Convertir zone_id en int Python si c'est un numpy int64
-            zone_id_int = int(zone_id) if zone_id is not None else None
-            print(f"🔍 DEBUG: Appel à db.report_incident avec zone_id={zone_id_int} (type: {type(zone_id_int)}), severity={severity}")
-            incident_id = db.report_incident(zone_id_int, description, severity)
-            print(f"🔍 DEBUG: db.report_incident retourné: {incident_id} (type: {type(incident_id)})")
-        except Exception as e:
-            error_msg = f"❌ Erreur lors de l'appel à db.report_incident: {e}"
-            print(error_msg)
-            import traceback
-            print(traceback.format_exc())
-            return None
         
         if incident_id:
             print(f"✅ Incident détecté et créé automatiquement (ID: {incident_id})")
@@ -1082,9 +1266,9 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
             # Envoyer une notification d'alerte
             try:
                 if is_non_potable:
-                    notification_message = f"⚠️ ALERTE: Qualité d'eau NON POTABLE détectée dans {zone_name}. {description[:100]}..."
+                    notification_message = f"ALERTE: Qualité d'eau NON POTABLE détectée dans {zone_name}. {description[:100]}..."
                 else:
-                    notification_message = f"⚠️ ALERTE: Paramètres critiques détectés dans {zone_name}. {description[:100]}..."
+                    notification_message = f"ALERTE: Paramètres critiques détectés dans {zone_name}. {description[:100]}..."
                 
                 notification_data = {
                     "zone_name": zone_name,
@@ -1116,8 +1300,24 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
 # TODO: Intégrer Clerk pour l'authentification
 
 def main():
-    # Authentification supprimée - sera gérée par Clerk
-    # TODO: Intégrer Clerk ici pour l'authentification
+    # Vérifier le token Clerk depuis les query params
+    token = st.query_params.get('token')
+    if token and 'clerk_token' not in st.session_state:
+        # Nouveau token reçu - le vérifier
+        is_valid, user_info = verify_clerk_token(token)
+        if is_valid and user_info:
+            st.session_state['clerk_user'] = user_info
+            st.session_state['clerk_token'] = token
+            # Nettoyer l'URL en supprimant le token
+            st.query_params.clear()
+            st.rerun()
+        else:
+            # Token invalide
+            st.error("Token d'authentification invalide. Veuillez vous reconnecter.")
+            st.query_params.clear()
+    elif token and 'clerk_token' in st.session_state:
+        # Token déjà vérifié - nettoyer l'URL
+        st.query_params.clear()
     
     # La sidebar est gérée nativement par Streamlit - pas besoin de code complexe
   
@@ -1224,25 +1424,79 @@ def main():
     </div>
     """, unsafe_allow_html=True)
     
-    # Authentification supprimée - sera gérée par Clerk
-    # TODO: Afficher le statut utilisateur depuis Clerk
-    # admin_logged_in = check_admin_login()  # Sera remplacé par Clerk
-    # user_logged_in = check_user_login()    # Sera remplacé par Clerk
+    # Afficher le statut utilisateur Clerk
+    clerk_user = st.session_state.get('clerk_user')
+    user_logged_in = check_user_login()
+    admin_logged_in = check_admin_login()
     
-    # Afficher le statut du service de notifications
+    if clerk_user:
+        user_name = clerk_user.get('first_name') or clerk_user.get('email', 'Utilisateur')
+        user_email = clerk_user.get('email', '')
+        st.sidebar.markdown(f"""
+        <div style="background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid #667eea;">
+            <p style="color: #667eea; margin: 0 0 0.5rem 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Connecté avec Clerk</p>
+            <p style="color: #2d3748; margin: 0; font-weight: 600; font-size: 1rem;">{user_name}</p>
+            <p style="color: #718096; margin: 0.25rem 0 0 0; font-size: 0.85rem;">{user_email}</p>
+            {f'<p style="color: #667eea; margin: 0.5rem 0 0 0; font-size: 0.85rem; font-weight: 600;">Administrateur</p>' if admin_logged_in else ''}
+        </div>
+        """, unsafe_allow_html=True)
+        
+        if st.sidebar.button("Déconnexion", use_container_width=True, key="logout_btn"):
+            st.session_state['clerk_user'] = None
+            st.session_state['clerk_token'] = None
+            st.query_params.clear()
+            st.success("Déconnecté avec succès!")
+            st.rerun()
+    else:
+        # Section de connexion Clerk
+        st.sidebar.markdown("""
+        <div style="background: linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid #dc2626;">
+            <p style="color: #dc2626; margin: 0 0 0.5rem 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Non connecté</p>
+            <p style="color: #718096; margin: 0; font-size: 0.85rem;">Connectez-vous pour accéder à toutes les fonctionnalités</p>
+        </div>
+        """, unsafe_allow_html=True)
+        
+        # Bouton de connexion avec lien utilisant st.link_button
+        clerk_login_url = "http://localhost:5173"
+        st.sidebar.link_button("Se connecter avec Clerk", clerk_login_url, use_container_width=True, type="primary")
+    
+    # Afficher le statut des services microservices
     notification_status = check_notification_service()
+    data_sim_status = check_data_simulation_service()
+    incident_mgr_status = check_incident_manager_service()
+    
+    # Service de Notifications
     status_color = "#2d8659" if notification_status else "#dc2626"
-    status_icon = "✅" if notification_status else "❌"
     status_text_notif = "Disponible" if notification_status else "Non disponible"
     st.sidebar.markdown(f"""
-    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if notification_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid {status_color};">
-        <p style="color: {status_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">{status_icon} Service de Notifications</p>
+    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if notification_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; border-left: 3px solid {status_color};">
+        <p style="color: {status_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service de Notifications</p>
         <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{status_text_notif} (Port {NOTIFICATION_SERVICE_PORT})</p>
     </div>
     """, unsafe_allow_html=True)
     
+    # Service Data Simulation
+    data_sim_color = "#2d8659" if data_sim_status else "#dc2626"
+    data_sim_text = "Disponible" if data_sim_status else "Non disponible"
+    st.sidebar.markdown(f"""
+    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if data_sim_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; border-left: 3px solid {data_sim_color};">
+        <p style="color: {data_sim_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service Data Simulation</p>
+        <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{data_sim_text} (Port 8001)</p>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    # Service Incident Manager
+    incident_mgr_color = "#2d8659" if incident_mgr_status else "#dc2626"
+    incident_mgr_text = "Disponible" if incident_mgr_status else "Non disponible"
+    st.sidebar.markdown(f"""
+    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if incident_mgr_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid {incident_mgr_color};">
+        <p style="color: {incident_mgr_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service Incident Manager</p>
+        <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{incident_mgr_text} (Port 8003)</p>
+    </div>
+    """, unsafe_allow_html=True)
+    
     if not notification_status:
-        with st.sidebar.expander("⚠️ Dépannage", expanded=False):
+        with st.sidebar.expander("Dépannage", expanded=False):
             st.markdown("""
             **Le service de notifications n'est pas accessible.**
             
@@ -1262,10 +1516,10 @@ def main():
             """)
             col1, col2 = st.columns(2)
             with col1:
-                if st.button("🔄 Réessayer", key="retry_notification_check"):
+                if st.button("Réessayer", key="retry_notification_check"):
                     st.rerun()
             with col2:
-                if st.button("🚀 Démarrer", key="start_notification_service"):
+                if st.button("Démarrer", key="start_notification_service"):
                     if start_notification_service():
                         st.success("Service démarré!")
                         st.rerun()
@@ -1315,138 +1569,283 @@ def main():
     page = st.session_state.get('current_page', "Home")
     
     if page == "Home":
-        st.markdown('<h1 class="page-header">Bienvenue dans le Système de Prédiction</h1>', unsafe_allow_html=True)
+        # Hero Section with Professional Design
+        st.markdown("""
+        <div style="
+            background: linear-gradient(135deg, #2d8659 0%, #1e6b47 50%, #2f855a 100%);
+            padding: 4rem 2rem;
+            border-radius: 20px;
+            margin-bottom: 3rem;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15);
+            text-align: center;
+            color: white;
+        ">
+            <h1 style="
+                font-size: 3.5rem;
+                font-weight: 700;
+                margin: 0 0 1rem 0;
+                text-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+                letter-spacing: -1px;
+            ">Système de Surveillance de la Qualité de l'Eau</h1>
+            <p style="
+                font-size: 1.4rem;
+                margin: 0;
+                opacity: 0.95;
+                font-weight: 300;
+            ">Tétouan, Maroc - Intelligence Artificielle pour la Protection de l'Eau</p>
+        </div>
+        """, unsafe_allow_html=True)
         
-        # Water image at the top
-        water_image_path = "images/water.jpg"
-        if os.path.exists(water_image_path):
-            st.image(water_image_path, use_container_width=True, caption="Qualité de l'eau")
+        # Dynamic Statistics from Database
+        if db:
+            overall_stats = db.get_overall_statistics()
+            zones_df = db.get_all_zones()
+            
+            # Récupérer les incidents via le service Incident Manager ou fallback DB
+            incidents = []
+            if check_incident_manager_service():
+                try:
+                    response = requests.get(
+                        f"{INCIDENT_MANAGER_SERVICE_URL}/api/incidents",
+                        params={"limit": 1000},
+                        timeout=5
+                    )
+                    if response.status_code == 200:
+                        incidents_data = response.json()
+                        incidents = [
+                            {
+                                'incident_id': inc.get('incident_id'),
+                                'zone_id': inc.get('zone_id'),
+                                'zone_name': inc.get('zone_name'),
+                                'description': inc.get('description'),
+                                'severity': inc.get('severity'),
+                                'status': inc.get('status'),
+                                'resolution': inc.get('resolution'),
+                                'created_at': inc.get('created_at'),
+                                'updated_at': inc.get('updated_at')
+                            }
+                            for inc in incidents_data
+                        ]
+                except:
+                    incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
+            else:
+                incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
+            
+            # Key Metrics Section
+            st.markdown('<h2 style="font-size: 2rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1.5rem 0; padding-bottom: 0.5rem; border-bottom: 3px solid #2d8659;">Statistiques en Temps Réel</h2>', unsafe_allow_html=True)
+            
+            if overall_stats and overall_stats.get('total_records', 0) > 0:
+                total_records = int(overall_stats.get('total_records', 0))
+                total_zones = int(overall_stats.get('total_zones', 0))
+                potable_count = int(overall_stats.get('potable_count', 0))
+                non_potable_count = int(overall_stats.get('non_potable_count', 0))
+                avg_confidence = float(overall_stats.get('avg_confidence', 0) or 0)
+                days_monitored = int(overall_stats.get('days_monitored', 0) or 0)
+                potable_percentage = (potable_count / total_records * 100) if total_records > 0 else 0
+                
+                # Main Statistics Grid
+                stat_col1, stat_col2, stat_col3, stat_col4 = st.columns(4)
+                
+                with stat_col1:
+                    st.markdown(f"""
+                    <div class="data-card" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none;">
+                        <div style="font-size: 0.9rem; opacity: 0.9; margin-bottom: 0.5rem; font-weight: 500;">Total Enregistrements</div>
+                        <div style="font-size: 2.5rem; font-weight: 700; margin: 0.5rem 0;">{total_records:,}</div>
+                        <div style="font-size: 0.85rem; opacity: 0.8;">Données collectées</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with stat_col2:
+                    st.markdown(f"""
+                    <div class="data-card" style="background: linear-gradient(135deg, #2d8659 0%, #1e6b47 100%); color: white; border: none;">
+                        <div style="font-size: 0.9rem; opacity: 0.9; margin-bottom: 0.5rem; font-weight: 500;">Zones Surveillées</div>
+                        <div style="font-size: 2.5rem; font-weight: 700; margin: 0.5rem 0;">{total_zones}</div>
+                        <div style="font-size: 0.85rem; opacity: 0.8;">Zones actives</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with stat_col3:
+                    st.markdown(f"""
+                    <div class="data-card" style="background: linear-gradient(135deg, #28a745 0%, #20c997 100%); color: white; border: none;">
+                        <div style="font-size: 0.9rem; opacity: 0.9; margin-bottom: 0.5rem; font-weight: 500;">Eau Potable</div>
+                        <div style="font-size: 2.5rem; font-weight: 700; margin: 0.5rem 0;">{potable_count:,}</div>
+                        <div style="font-size: 0.85rem; opacity: 0.8;">{potable_percentage:.1f}% du total</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with stat_col4:
+                    st.markdown(f"""
+                    <div class="data-card" style="background: linear-gradient(135deg, #dc2626 0%, #b91c1c 100%); color: white; border: none;">
+                        <div style="font-size: 0.9rem; opacity: 0.9; margin-bottom: 0.5rem; font-weight: 500;">Eau Non Potable</div>
+                        <div style="font-size: 2.5rem; font-weight: 700; margin: 0.5rem 0;">{non_potable_count:,}</div>
+                        <div style="font-size: 0.85rem; opacity: 0.8;">{(100-potable_percentage):.1f}% du total</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                # Secondary Statistics
+                st.markdown('<div style="margin: 2rem 0;"></div>', unsafe_allow_html=True)
+                sec_stat_col1, sec_stat_col2, sec_stat_col3, sec_stat_col4 = st.columns(4)
+                
+                with sec_stat_col1:
+                    avg_ph = float(overall_stats.get('avg_ph', 0) or 0)
+                    st.markdown(f"""
+                    <div class="data-card" style="border-left: 4px solid #667eea;">
+                        <div class="param-label">pH Moyen</div>
+                        <div class="param-value" style="color: #667eea;">{avg_ph:.2f}</div>
+                        <div style="font-size: 0.8rem; color: #6c757d; margin-top: 0.5rem;">Norme: 6.5 - 8.5</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with sec_stat_col2:
+                    avg_turbidity = float(overall_stats.get('avg_turbidity', 0) or 0)
+                    st.markdown(f"""
+                    <div class="data-card" style="border-left: 4px solid #2d8659;">
+                        <div class="param-label">Turbidité Moyenne</div>
+                        <div class="param-value" style="color: #2d8659;">{avg_turbidity:.2f} NTU</div>
+                        <div style="font-size: 0.8rem; color: #6c757d; margin-top: 0.5rem;">Max recommandé: 5.0</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with sec_stat_col3:
+                    st.markdown(f"""
+                    <div class="data-card" style="border-left: 4px solid #f59e0b;">
+                        <div class="param-label">Confiance Moyenne</div>
+                        <div class="param-value" style="color: #f59e0b;">{avg_confidence:.1f}%</div>
+                        <div style="font-size: 0.8rem; color: #6c757d; margin-top: 0.5rem;">Précision du modèle</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with sec_stat_col4:
+                    open_incidents = len([inc for inc in incidents if inc.get('status') in ['Ouvert', 'En cours']])
+                    st.markdown(f"""
+                    <div class="data-card" style="border-left: 4px solid #dc2626;">
+                        <div class="param-label">Incidents Actifs</div>
+                        <div class="param-value" style="color: #dc2626;">{open_incidents}</div>
+                        <div style="font-size: 0.8rem; color: #6c757d; margin-top: 0.5rem;">En cours de traitement</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                # Days Monitored
+                if days_monitored > 0:
+                    st.markdown(f"""
+                    <div style="
+                        background: linear-gradient(135deg, #f0f7f4 0%, #e8f5e9 100%);
+                        padding: 1.5rem;
+                        border-radius: 12px;
+                        margin: 2rem 0;
+                        border-left: 4px solid #2d8659;
+                        text-align: center;
+                    ">
+                        <p style="margin: 0; font-size: 1.1rem; color: #2d3748;">
+                            <strong style="color: #2d8659;">{days_monitored}</strong> jour(s) de surveillance continue
+                        </p>
+                    </div>
+                    """, unsafe_allow_html=True)
+            else:
+                st.info("Aucune donnée disponible dans la base de données. Commencez par ajouter des zones et des enregistrements.")
         else:
-            # Create a placeholder if image doesn't exist
-            st.markdown("""
-            <div style="background: linear-gradient(135deg, #2d8659 0%, #1e6b47 100%); height: 300px; border-radius: 12px; display: flex; align-items: center; justify-content: center; margin-bottom: 2rem;">
-                <h2 style="color: white; font-size: 2rem; text-align: center;">Eau Pure et Saine</h2>
-            </div>
-            """, unsafe_allow_html=True)
+            st.warning("⚠️ Connexion à la base de données non disponible. Les statistiques ne peuvent pas être affichées.")
+            st.info("Configurez MySQL pour voir les statistiques en temps réel.")
         
-        # Introduction avec design moderne
+        # Introduction Section
+        st.markdown('<div style="margin: 3rem 0;"></div>', unsafe_allow_html=True)
+        st.markdown('<h2 style="font-size: 2rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1.5rem 0; padding-bottom: 0.5rem; border-bottom: 3px solid #2d8659;">À Propos du Système</h2>', unsafe_allow_html=True)
+        
         intro_col1, intro_col2 = st.columns([2, 1])
         with intro_col1:
             st.markdown("""
-            <div class="content-card">
-                <h3 style="color: #2d8659; margin-bottom: 1rem; font-size: 1.3rem; font-weight: 600;">À propos du système</h3>
+            <div class="content-card" style="padding: 2rem;">
+                <h3 style="color: #2d8659; margin-bottom: 1rem; font-size: 1.5rem; font-weight: 600;">Système Intelligent de Surveillance</h3>
+                <p style="font-size: 1.1rem; line-height: 1.8; color: #4a5568; margin: 0 0 1rem 0;">
+                Notre plateforme utilise l'intelligence artificielle et l'apprentissage automatique pour surveiller 
+                et prédire la qualité de l'eau dans la région de Tétouan au Maroc. Le système analyse en temps réel 
+                plusieurs paramètres critiques de qualité d'eau pour garantir la sécurité et la potabilité de l'eau.
+                </p>
                 <p style="font-size: 1.05rem; line-height: 1.8; color: #4a5568; margin: 0;">
-                Cette application utilise l'intelligence artificielle pour prédire la qualité de l'eau 
-                dans la région de Tétouan au Maroc. Le système analyse plusieurs paramètres de qualité 
-                d'eau pour déterminer si l'eau est potable ou non.
+                <strong>Technologies utilisées:</strong> Machine Learning, Analyse de données en temps réel, 
+                Système de notifications automatiques, Gestion d'incidents intelligente.
                 </p>
             </div>
             """, unsafe_allow_html=True)
         
         with intro_col2:
             st.markdown("""
-            <div class="content-card" style="background: linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%); border-left: 4px solid #2d8659;">
-                <h4 style="color: #2d8659; margin-bottom: 0.5rem; font-size: 1.1rem; font-weight: 600;">Astuce</h4>
-                <p style="margin: 0; font-size: 0.95rem; line-height: 1.6; color: #4a5568;">Sélectionnez une zone dans l'onglet 
-                <strong>Prédiction</strong> pour voir instantanément la qualité de l'eau.</p>
+            <div class="content-card" style="background: linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%); border-left: 4px solid #2d8659; padding: 2rem;">
+                <h4 style="color: #2d8659; margin-bottom: 1rem; font-size: 1.3rem; font-weight: 600;">Guide Rapide</h4>
+                <ul style="color: #4a5568; font-size: 1rem; line-height: 2; margin: 0; padding-left: 1.5rem;">
+                    <li>Sélectionnez une zone dans <strong>Prédiction</strong></li>
+                    <li>Consultez les statistiques par zone</li>
+                    <li>Surveillez les incidents en temps réel</li>
+                    <li>Recevez des notifications automatiques</li>
+                </ul>
             </div>
             """, unsafe_allow_html=True)
         
-        # Features avec design moderne
-        st.markdown('<h2 style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1rem 0; padding-bottom: 0.5rem; border-bottom: 2px solid #e2e8f0;">Fonctionnalités</h2>', unsafe_allow_html=True)
+        # Features Section
+        st.markdown('<div style="margin: 3rem 0;"></div>', unsafe_allow_html=True)
+        st.markdown('<h2 style="font-size: 2rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1.5rem 0; padding-bottom: 0.5rem; border-bottom: 3px solid #2d8659;">Fonctionnalités Principales</h2>', unsafe_allow_html=True)
         
         feat_col1, feat_col2, feat_col3 = st.columns(3)
         
         with feat_col1:
             st.markdown("""
-            <div class="param-card">
-                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.2rem;">Prédiction Instantanée</h3>
-                <p style="color: #6c757d; font-size: 0.95rem; line-height: 1.6; margin: 0;">Sélectionnez une zone et obtenez 
-                immédiatement la prédiction de qualité d'eau basée sur les données enregistrées.</p>
+            <div class="param-card" style="height: 100%;">
+                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.3rem; font-weight: 600;">Prédiction Instantanée</h3>
+                <p style="color: #6c757d; font-size: 1rem; line-height: 1.7; margin: 0;">
+                Obtenez des prédictions de qualité d'eau en temps réel basées sur les dernières données collectées. 
+                Le système utilise des modèles d'ensemble optimisés pour une précision maximale.
+                </p>
             </div>
             """, unsafe_allow_html=True)
         
         with feat_col2:
             st.markdown("""
-            <div class="param-card">
-                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.2rem;">Gestion des Données</h3>
-                <p style="color: #6c757d; font-size: 0.95rem; line-height: 1.6; margin: 0;">Consultez et gérez tous les 
-                enregistrements de qualité d'eau par zone avec des filtres avancés.</p>
+            <div class="param-card" style="height: 100%;">
+                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.3rem; font-weight: 600;">Analytics Avancés</h3>
+                <p style="color: #6c757d; font-size: 1rem; line-height: 1.7; margin: 0;">
+                Analysez les tendances historiques, les statistiques détaillées par zone, et visualisez 
+                les données avec des graphiques interactifs pour une meilleure compréhension.
+                </p>
             </div>
             """, unsafe_allow_html=True)
         
         with feat_col3:
             st.markdown("""
-            <div class="param-card">
-                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.2rem;">Statistiques Avancées</h3>
-                <p style="color: #6c757d; font-size: 0.95rem; line-height: 1.6; margin: 0;">Analysez les tendances et 
-                statistiques détaillées pour chaque zone de Tétouan.</p>
+            <div class="param-card" style="height: 100%;">
+                <h3 style="color: #2d8659; margin-bottom: 0.75rem; font-size: 1.3rem; font-weight: 600;">Notifications Intelligentes</h3>
+                <p style="color: #6c757d; font-size: 1rem; line-height: 1.7; margin: 0;">
+                Recevez des alertes automatiques lorsque des problèmes de qualité d'eau sont détectés. 
+                Le système crée automatiquement des incidents pour un suivi efficace.
+                </p>
             </div>
             """, unsafe_allow_html=True)
         
-        # Paramètres avec design amélioré
-        st.markdown('<h2 style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1rem 0; padding-bottom: 0.5rem; border-bottom: 2px solid #e2e8f0;">Paramètres de Qualité d\'Eau</h2>', unsafe_allow_html=True)
+        # Water Quality Parameters Section
+        st.markdown('<div style="margin: 3rem 0;"></div>', unsafe_allow_html=True)
+        st.markdown('<h2 style="font-size: 2rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1.5rem 0; padding-bottom: 0.5rem; border-bottom: 3px solid #2d8659;">Paramètres de Qualité d\'Eau Surveillés</h2>', unsafe_allow_html=True)
         
         param_col1, param_col2, param_col3 = st.columns(3)
         
         params = [
-            ("pH", "Niveau d'acidité/alcalinité (0-14)"),
-            ("Hardness", "Dureté de l'eau"),
-            ("Solids", "Solides dissous totaux"),
-            ("Chloramines", "Concentration de chloramines"),
-            ("Sulfate", "Concentration de sulfate"),
-            ("Conductivity", "Conductivité électrique"),
-            ("Organic Carbon", "Carbone organique total"),
-            ("Trihalomethanes", "Concentration de THM"),
-            ("Turbidity", "Turbidité de l'eau")
+            ("pH", "Niveau d'acidité/alcalinité", "6.5 - 8.5", "#667eea"),
+            ("Hardness", "Dureté de l'eau", "100-200 mg/L", "#2d8659"),
+            ("Solids", "Solides dissous totaux", "< 30000 mg/L", "#f59e0b"),
+            ("Chloramines", "Concentration de chloramines", "< 10 mg/L", "#dc2626"),
+            ("Sulfate", "Concentration de sulfate", "200-350 mg/L", "#8b5cf6"),
+            ("Conductivity", "Conductivité électrique", "< 1000 µS/cm", "#06b6d4"),
+            ("Organic Carbon", "Carbone organique total", "< 15 mg/L", "#10b981"),
+            ("Trihalomethanes", "Concentration de THM", "40-70 µg/L", "#ec4899"),
+            ("Turbidity", "Turbidité de l'eau", "< 5.0 NTU", "#6366f1")
         ]
         
-        for i, (name, desc) in enumerate(params):
+        for i, (name, desc, norm, color) in enumerate(params):
             col = param_col1 if i % 3 == 0 else (param_col2 if i % 3 == 1 else param_col3)
             with col:
                 st.markdown(f"""
-                <div class="param-card">
-                    <div class="param-label">{name}</div>
-                    <p style="font-size: 0.9rem; color: #6c757d; margin-top: 0.5rem; line-height: 1.5;">{desc}</p>
-                </div>
-                """, unsafe_allow_html=True)
-        
-        # Statistiques du dataset
-        if os.path.exists('water_potability.csv'):
-            st.markdown('<h2 style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin: 2rem 0 1rem 0; padding-bottom: 0.5rem; border-bottom: 2px solid #e2e8f0;">Statistiques du Dataset</h2>', unsafe_allow_html=True)
-            df_info = pd.read_csv('water_potability.csv')
-            
-            stat_col1, stat_col2, stat_col3 = st.columns(3)
-            
-            with stat_col1:
-                st.markdown(f"""
-                <div class="data-card">
-                    <div class="param-label">Total des Enregistrements</div>
-                    <div class="param-value">{len(df_info):,}</div>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            with stat_col2:
-                potable = df_info['Potability'].sum()
-                st.markdown(f"""
-                <div class="data-card" style="border-left-color: #28a745;">
-                    <div class="param-label">Eau Potable</div>
-                    <div class="param-value" style="color: #28a745;">{potable:,}</div>
-                    <div style="margin-top: 0.5rem; color: #6c757d;">
-                        ({potable/len(df_info)*100:.1f}%)
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            with stat_col3:
-                non_potable = len(df_info) - potable
-                st.markdown(f"""
-                <div class="data-card" style="border-left-color: #dc3545;">
-                    <div class="param-label">Eau Non Potable</div>
-                    <div class="param-value" style="color: #dc3545;">{non_potable:,}</div>
-                    <div style="margin-top: 0.5rem; color: #6c757d;">
-                        ({non_potable/len(df_info)*100:.1f}%)
-                    </div>
+                <div class="param-card" style="border-top: 3px solid {color};">
+                    <div class="param-label" style="color: {color};">{name}</div>
+                    <p style="font-size: 0.95rem; color: #4a5568; margin: 0.5rem 0; line-height: 1.6; font-weight: 500;">{desc}</p>
+                    <p style="font-size: 0.85rem; color: #6c757d; margin-top: 0.5rem; font-style: italic;">Norme: {norm}</p>
                 </div>
                 """, unsafe_allow_html=True)
     
@@ -1726,7 +2125,7 @@ def main():
                     st.info("No statistics available for this zone.")
     
     elif page == "Simulation":
-        st.markdown('<h1 class="page-header">💧 Simulation de Qualité d\'Eau</h1>', unsafe_allow_html=True)
+        st.markdown('<h1 class="page-header">Simulation de Qualité d\'Eau</h1>', unsafe_allow_html=True)
         st.markdown("""
         <div class="info-box">
             <p style="margin: 0; font-size: 1.05rem; line-height: 1.6;">
@@ -1736,35 +2135,32 @@ def main():
         </div>
         """, unsafe_allow_html=True)
         
-        # Importer le module de simulation
-        try:
-            # Ajouter le chemin parent au PYTHONPATH si nécessaire
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            
-            # Importer simulate depuis shared
-            from shared import simulate
-            # Recharger le module si nécessaire
-            if 'shared.simulate' in sys.modules:
-                importlib.reload(sys.modules['shared.simulate'])
-            else:
-                importlib.reload(simulate)
-        except ImportError as e:
-            st.error(f"Le module simulate.py n'est pas disponible: {e}")
-            import traceback
-            with st.expander("Détails de l'erreur"):
-                st.code(traceback.format_exc())
-            st.stop()
-        except Exception as e:
-            st.error(f"Erreur lors du chargement du module simulate: {e}")
-            import traceback
-            with st.expander("Détails de l'erreur"):
-                st.code(traceback.format_exc())
-            st.stop()
+        # Vérifier la disponibilité des services
+        data_sim_available = check_data_simulation_service()
+        
+        # Afficher le statut des services
+        if not data_sim_available:
+            st.sidebar.warning("⚠️ Service Data Simulation non disponible - utilisation du fallback local")
+            st.sidebar.info("Pour démarrer: `cd services/data-simulation && python main.py`")
+        
+        # Fallback: Importer le module de simulation local si le service n'est pas disponible
+        simulate_module = None
+        if not data_sim_available:
+            try:
+                script_dir = os.path.dirname(os.path.abspath(__file__))
+                if script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+                
+                from shared import simulate as simulate_module
+                if 'shared.simulate' in sys.modules:
+                    importlib.reload(sys.modules['shared.simulate'])
+            except ImportError as e:
+                st.warning(f"Module simulate local non disponible: {e}")
+            except Exception as e:
+                st.warning(f"Erreur chargement simulate local: {e}")
         
         # Sidebar pour simulation (comme WaterSense-main)
-        st.sidebar.header("🕹️ Simulation")
+        st.sidebar.header("Simulation")
         st.sidebar.info("Utilisez ce panneau pour générer des données.")
         
         # Sélection de la zone
@@ -1788,12 +2184,61 @@ def main():
         force_anomaly = st.sidebar.checkbox("Forcer une anomalie (eau non potable)", value=False)
         
         # Bouton pour simuler (comme WaterSense-main)
-        if st.sidebar.button("🎲 Simuler Nouvelle Lecture", use_container_width=True, type="primary"):
+        if st.sidebar.button("Simuler Nouvelle Lecture", use_container_width=True, type="primary"):
             script_dir = os.path.dirname(os.path.abspath(__file__))
             models_dir = os.path.join(script_dir, 'models')
             
-            # 1. Simuler les données (comme /simulate de data_acquisition)
-            data, analysis = simulate.simulate_and_analyze(models_dir=models_dir, include_anomaly=force_anomaly)
+            # 1. Simuler les données via le service Data Simulation ou fallback local
+            if data_sim_available:
+                # Utiliser le service Data Simulation
+                water_data = simulate_water_data_via_service(include_anomaly=force_anomaly, zone_name=zone_selected)
+                
+                # Préparer les features pour l'analyse
+                features = {
+                    'ph': water_data['ph'],
+                    'Hardness': water_data['Hardness'],
+                    'Solids': water_data['Solids'],
+                    'Chloramines': water_data['Chloramines'],
+                    'Sulfate': water_data['Sulfate'],
+                    'Conductivity': water_data['Conductivity'],
+                    'Organic_carbon': water_data['Organic_carbon'],
+                    'Trihalomethanes': water_data['Trihalomethanes'],
+                    'Turbidity': water_data['Turbidity']
+                }
+                
+                # Analyser avec le modèle ML
+                if model and scaler and imputer:
+                    prediction, confidence = predict_water_quality(
+                        features, model, scaler, imputer,
+                        feature_selector, selected_features, is_optimized
+                    )
+                    
+                    # Créer l'objet analysis au format attendu
+                    analysis = {
+                        'prediction': prediction,
+                        'confidence': confidence,
+                        'status': 'Critique' if prediction == 0 else ('Avertissement' if confidence < 75 else 'Normal'),
+                        'message': f"Qualité: {'Non Potable' if prediction == 0 else 'Potable'} (Confiance: {confidence:.1f}%)",
+                        'quality_status': 'non_potable' if prediction == 0 else 'potable'
+                    }
+                else:
+                    st.error("Modèle non disponible pour l'analyse")
+                    analysis = {
+                        'prediction': 1, 
+                        'confidence': 0, 
+                        'status': 'Erreur', 
+                        'message': 'Modèle non disponible',
+                        'quality_status': 'unknown'
+                    }
+                
+                data = water_data
+            else:
+                # Fallback: utiliser shared.simulate
+                if simulate_module:
+                    data, analysis = simulate_module.simulate_and_analyze(models_dir=models_dir, include_anomaly=force_anomaly)
+                else:
+                    st.error("Aucune méthode de simulation disponible")
+                    st.stop()
             
             # Afficher les données simulées dans la sidebar
             st.sidebar.success(f"""
@@ -1855,11 +2300,11 @@ def main():
             
             # Afficher le statut
             if analysis['status'] == "Critique":
-                st.sidebar.error(f"🚨 **Problème Critique:** {analysis['message']}")
+                st.sidebar.error(f"**Problème Critique:** {analysis['message']}")
             elif analysis['status'] == "Avertissement":
-                st.sidebar.warning(f"⚠️ **Attention:** {analysis['message']}")
+                st.sidebar.warning(f"**Attention:** {analysis['message']}")
             else:
-                st.sidebar.success(f"✅ **Qualité Normale:** {analysis['message']}")
+                st.sidebar.success(f"**Qualité Normale:** {analysis['message']}")
             
             # Si les conditions ne sont pas bonnes, créer un incident et notifier
             # IMPORTANT: Les incidents et notifications sont créés UNIQUEMENT lors des simulations,
@@ -1867,7 +2312,7 @@ def main():
             if conditions_not_good:
                 # Afficher les paramètres critiques détectés
                 if has_critical_params:
-                    st.sidebar.warning(f"⚠️ **Paramètres critiques:** {', '.join(critical_conditions)}")
+                    st.sidebar.warning(f"**Paramètres critiques:** {', '.join(critical_conditions)}")
                 
                 # Créer un incident et notifier directement avec les valeurs simulées, même sans zone
                 # Générer un nom aléatoire pour la zone de simulation si aucune zone n'est sélectionnée
@@ -1890,15 +2335,15 @@ def main():
                     prediction_for_incident = 0 if (is_non_potable or has_critical_params) else analysis['prediction']
                     
                     # Debug: Afficher les informations avant création
-                    st.sidebar.info(f"🔍 Debug: is_non_potable={is_non_potable}, has_critical_params={has_critical_params}, prediction={prediction_for_incident}")
+                    st.sidebar.info(f"Debug: is_non_potable={is_non_potable}, has_critical_params={has_critical_params}, prediction={prediction_for_incident}")
                     
                     # Vérifier la connexion à la base de données
                     if db_sim.connection is None or not db_sim.connection.is_connected():
-                        st.sidebar.warning("⚠️ Reconnexion à la base de données...")
+                        st.sidebar.warning("Reconnexion à la base de données...")
                         if not db_sim.connect():
-                            st.sidebar.error("❌ Erreur: Impossible de se connecter à la base de données")
+                            st.sidebar.error("Erreur: Impossible de se connecter à la base de données")
                         else:
-                            st.sidebar.success("✅ Connexion à la base de données rétablie")
+                            st.sidebar.success("Connexion à la base de données rétablie")
                     
                     # Créer l'incident avec ou sans zone
                     # Si pas de zone, créer un incident avec zone_id=None ou créer une zone "Simulation"
@@ -1915,7 +2360,7 @@ def main():
                         if critical_conditions:
                             values_summary += f", Problèmes: {', '.join(critical_conditions)}"
                         
-                        description = f"⚠️ ALERTE SIMULATION: Qualité d'eau NON POTABLE détectée. Valeurs simulées - {values_summary}. Confiance: {analysis['confidence']:.1f}%"
+                        description = f"ALERTE SIMULATION: Qualité d'eau NON POTABLE détectée. Valeurs simulées - {values_summary}. Confiance: {analysis['confidence']:.1f}%"
                         
                         # Créer une zone de simulation avec un nom aléatoire dans la région Tetouan
                         try:
@@ -1924,7 +2369,7 @@ def main():
                             if not sim_zone_id:
                                 # Créer une nouvelle zone de simulation dans la région Tetouan
                                 sim_zone_id = db_sim.add_zone(simulation_zone_name, "Tetouan")
-                                st.sidebar.info(f"📍 Nouvelle zone créée: {simulation_zone_name} (Région: Tetouan)")
+                                st.sidebar.info(f"Nouvelle zone créée: {simulation_zone_name} (Région: Tetouan)")
                             
                             if sim_zone_id:
                                 incident_id = detect_and_report_incident(
@@ -1934,15 +2379,15 @@ def main():
                             else:
                                 # Si on ne peut pas créer/utiliser la zone Simulation, créer quand même la notification
                                 incident_id = None
-                                st.sidebar.warning("⚠️ Incident non créé en base (pas de zone), mais notification envoyée")
+                                st.sidebar.warning("Incident non créé en base (pas de zone), mais notification envoyée")
                         except Exception as e:
                             incident_id = None
-                            st.sidebar.warning(f"⚠️ Incident non créé en base: {str(e)}, mais notification envoyée")
+                            st.sidebar.warning(f"Incident non créé en base: {str(e)}, mais notification envoyée")
                     
                     if incident_id:
-                        st.sidebar.success(f"✅ **Incident Créé** (ID: {incident_id})")
+                        st.sidebar.success(f"**Incident Créé** (ID: {incident_id})")
                     elif not zone_id_sim:
-                        st.sidebar.info("ℹ️ Notification envoyée avec valeurs simulées (pas d'incident en base sans zone)")
+                        st.sidebar.info("Notification envoyée avec valeurs simulées (pas d'incident en base sans zone)")
                     
                     # Notifier les citoyens avec les valeurs simulées
                     # Créer un message détaillé avec les valeurs
@@ -1958,25 +2403,29 @@ def main():
                     )
                     
                     if notification_sent:
-                        st.sidebar.info(f"📢 **Citoyens Notifiés** - {values_msg}")
+                        st.sidebar.info(f"**Citoyens Notifiés** - {values_msg}")
                     else:
-                        st.sidebar.warning("⚠️ Notification non envoyée (service non disponible)")
+                        st.sidebar.warning("Notification non envoyée (service non disponible)")
                 else:
-                    st.sidebar.error("❌ Base de données non disponible")
+                    st.sidebar.error("Base de données non disponible")
             else:
                 # Conditions bonnes - pas d'incident ni de notification
-                st.sidebar.success("✅ Aucun problème détecté - Pas d'incident créé")
+                st.sidebar.success("Aucun problème détecté - Pas d'incident créé")
             
-            # Ajouter au store
-            simulate.add_to_store(data, analysis)
+            # Ajouter au store (via service ou fallback)
+            if data_sim_available:
+                # Les données sont déjà stockées dans le service Data Simulation
+                pass
+            elif simulate_module:
+                simulate_module.add_to_store(data, analysis)
             st.rerun()
         
         # Affichage principal (comme WaterSense-main dashboard)
-        st.subheader("📊 Flux de Données Temps Réel")
+        st.subheader("Flux de Données Temps Réel")
         st.info("Visualisation des indicateurs de qualité de l'eau en direct.")
         
-        # Récupérer les données du store
-        data_list = simulate.get_data_store(limit=100)
+        # Récupérer les données du store (via service ou fallback)
+        data_list = get_simulated_data_history(limit=100, zone_name=zone_selected)
         
         if data_list:
             df = pd.DataFrame(data_list)
@@ -2043,7 +2492,7 @@ def main():
                 # Export CSV
                 csv = df[available_cols].to_csv(index=False)
                 st.download_button(
-                    label="📥 Télécharger en CSV",
+                    label="Télécharger en CSV",
                     data=csv,
                     file_name=f"water_quality_simulation_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                     mime="text/csv",
@@ -2053,7 +2502,7 @@ def main():
             st.warning("Aucune donnée disponible. Cliquez sur 'Simuler Nouvelle Lecture' dans la barre latérale pour commencer.")
         
         # Auto-refresh optionnel (comme WaterSense-main)
-        if st.checkbox("🔄 Rafraîchissement automatique", value=False):
+        if st.checkbox("Rafraîchissement automatique", value=False):
             time.sleep(5)
             st.rerun()
     
@@ -2071,16 +2520,14 @@ def main():
             import requests
             
             # Essayer de se connecter au service de notifications
-            notification_service_url = "http://localhost:8004"
-            
             try:
-                response = requests.get(f"{notification_service_url}/api/notifications", timeout=2)
+                response = requests.get(f"{NOTIFICATION_SERVICE_URL}/api/notifications", timeout=2)
                 if response.status_code == 200:
                     notifications = response.json()
                     
                     # Debug: Afficher le nombre total de notifications récupérées
                     if notifications:
-                        st.info(f"📊 Total de notifications récupérées: {len(notifications)}")
+                        st.info(f"Total de notifications récupérées: {len(notifications)}")
                     
                     if notifications:
                         # Filtrer par zone si une zone est sélectionnée
@@ -2155,12 +2602,46 @@ def main():
             with tab1:
                 st.markdown('<h2 style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0; padding-bottom: 0.5rem; border-bottom: 2px solid #e2e8f0;">Incidents Enregistrés</h2>', unsafe_allow_html=True)
                 
-                # Récupérer les incidents depuis la base de données
-                incidents = db.get_all_incidents() if hasattr(db, 'get_all_incidents') else []
+                # Récupérer les incidents via le service Incident Manager ou fallback DB
+                incidents = []
+                if check_incident_manager_service():
+                    try:
+                        response = requests.get(
+                            f"{INCIDENT_MANAGER_SERVICE_URL}/api/incidents",
+                            params={"limit": 1000},
+                            timeout=5
+                        )
+                        if response.status_code == 200:
+                            incidents_data = response.json()
+                            # Convertir au format attendu par l'interface
+                            incidents = []
+                            for inc in incidents_data:
+                                incidents.append({
+                                    'incident_id': inc.get('incident_id'),
+                                    'zone_id': inc.get('zone_id'),
+                                    'zone_name': inc.get('zone_name'),
+                                    'description': inc.get('description'),
+                                    'severity': inc.get('severity'),
+                                    'status': inc.get('status'),
+                                    'resolution': inc.get('resolution'),
+                                    'created_at': inc.get('created_at'),
+                                    'updated_at': inc.get('updated_at')
+                                })
+                            print(f"✅ Incidents récupérés via Incident Manager Service: {len(incidents)}")
+                        else:
+                            print(f"⚠️ Erreur Incident Manager Service: {response.status_code}")
+                            # Fallback sur DB
+                            incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
+                    except Exception as e:
+                        print(f"⚠️ Erreur avec Incident Manager Service, fallback DB: {e}")
+                        incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
+                else:
+                    # Service non disponible, utiliser DB directement
+                    incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
                 
                 # Debug: Afficher le nombre total d'incidents récupérés
                 if incidents:
-                    st.info(f"📊 Total d'incidents récupérés: {len(incidents)}")
+                    st.info(f"Total d'incidents récupérés: {len(incidents)}")
                 
                 if incidents:
                     # Filtrer par zone
@@ -2244,7 +2725,32 @@ def main():
                             else:
                                 zone_id = db.get_zone_id(zone_name)
                                 if zone_id:
-                                    incident_id = db.report_incident(zone_id, description, severity) if hasattr(db, 'report_incident') else None
+                                    # Utiliser le service Incident Manager ou fallback DB
+                                    incident_id = None
+                                    if check_incident_manager_service():
+                                        try:
+                                            payload = {
+                                                "zone_id": int(zone_id),
+                                                "zone_name": zone_name,
+                                                "description": description,
+                                                "severity": severity,
+                                                "location": None
+                                            }
+                                            response = requests.post(
+                                                f"{INCIDENT_MANAGER_SERVICE_URL}/api/incidents",
+                                                json=payload,
+                                                timeout=5
+                                            )
+                                            if response.status_code == 200:
+                                                incident_data = response.json()
+                                                incident_id = incident_data.get('incident_id')
+                                        except Exception as e:
+                                            print(f"⚠️ Erreur avec Incident Manager Service: {e}")
+                                            # Fallback sur DB
+                                            incident_id = db.report_incident(zone_id, description, severity) if hasattr(db, 'report_incident') else None
+                                    else:
+                                        # Service non disponible, utiliser DB
+                                        incident_id = db.report_incident(zone_id, description, severity) if hasattr(db, 'report_incident') else None
                                     
                                     if incident_id:
                                         st.success(f"Incident signalé avec succès! (ID: {incident_id})")
@@ -2252,14 +2758,13 @@ def main():
                                         # Envoyer une notification
                                         try:
                                             import requests
-                                            notification_service_url = "http://localhost:8004"
                                             notification_data = {
                                                 "zone_name": zone_name,
                                                 "message": f"Incident signalé: {description[:100]}...",
                                                 "notification_type": "alert" if severity == "high" else "warning",
                                                 "water_quality_status": "non_potable"
                                             }
-                                            requests.post(f"{notification_service_url}/api/notifications/send", json=notification_data, timeout=2)
+                                            requests.post(f"{NOTIFICATION_SERVICE_URL}/api/notifications/send", json=notification_data, timeout=2)
                                         except:
                                             pass  # Le service de notifications n'est peut-être pas disponible
                                         

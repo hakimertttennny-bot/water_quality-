@@ -106,6 +106,30 @@ services:
       retries: 3
       start_period: 10s
 
+  # Microservice: Clerk Authentication Service
+  clerk-auth:
+    build:
+      context: ./services/clerk-auth
+      dockerfile: Dockerfile
+    container_name: clerk-auth-service
+    restart: unless-stopped
+    ports:
+      - "8005:8005"
+    environment:
+      - PORT=8005
+      - CLERK_PUBLISHABLE_KEY=${CLERK_PUBLISHABLE_KEY}
+      - CLERK_SECRET_KEY=${CLERK_SECRET_KEY}
+      - CLERK_WEBHOOK_SECRET=${CLERK_WEBHOOK_SECRET}
+      - CLERK_API_URL=${CLERK_API_URL:-https://api.clerk.com/v1}
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
 volumes:
   mysql_data:
   incident_reports:

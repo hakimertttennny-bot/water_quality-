@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # Service MySQL pour la base de données
   mysql:
@@ -13,6 +11,7 @@ services:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
+      - ./water_quality_db.sql:/docker-entrypoint-initdb.d/water_quality_db.sql
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
       interval: 10s
@@ -36,6 +35,10 @@ services:
       - DB_USER=root
       - DB_PASSWORD=rootpassword
       - DB_PORT=3306
+      - NOTIFICATION_SERVICE_HOST=citizen-notifier-service
+      - CLERK_AUTH_SERVICE_HOST=clerk-auth-service
+      - DATA_SIMULATION_SERVICE_HOST=data-simulation-service
+      - INCIDENT_MANAGER_SERVICE_HOST=incident-manager-service
     volumes:
       # Monter les modèles et images pour persistance
       - ./models:/app/models
@@ -45,11 +48,80 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      citizen-notifier:
+        condition: service_healthy
+      data-simulation:
+        condition: service_healthy
+      incident-manager:
+        condition: service_healthy
     networks:
       - water_quality_network
 
+  # Microservice: Data Simulation Service
+  data-simulation:
+    build:
+      context: ./services/data-simulation
+      dockerfile: Dockerfile
+    container_name: data-simulation-service
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - PORT=8001
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Incident Manager Service
+  incident-manager:
+    build:
+      context: ./services/incident-manager
+      dockerfile: Dockerfile
+    container_name: incident-manager-service
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      - PORT=8003
+    volumes:
+      - incident_reports:/app/incident_reports
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Citizen Notifier Service
+  citizen-notifier:
+    build:
+      context: ./services/citizen-notifier
+      dockerfile: Dockerfile
+    container_name: citizen-notifier-service
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    environment:
+      - PORT=8004
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
 volumes:
   mysql_data:
+  incident_reports:
 
 networks:
   water_quality_network:

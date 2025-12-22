@@ -32,6 +32,11 @@ Service de prédiction de la qualité de l'eau utilisant des modèles de machine
 - **Dossier:** `prediction/`
 - **Documentation:** http://localhost:8002/docs
 
+### 5. Clerk Authentication Service (Port 8005)
+Service d'authentification et d'autorisation utilisant Clerk.
+- **Dossier:** `clerk-auth/`
+- **Documentation:** http://localhost:8005/docs
+
 ## Lancer tous les services
 
 ### Avec Docker Compose
@@ -58,6 +63,13 @@ python main.py
 # Prediction Service
 cd services/prediction
 python main.py
+
+# Clerk Auth Service
+cd services/clerk-auth
+export CLERK_PUBLISHABLE_KEY=pk_test_...
+export CLERK_SECRET_KEY=sk_test_...
+export CLERK_WEBHOOK_SECRET=whsec_...
+python main.py
 ```
 
 ### Individuellement (avec Docker)
@@ -82,6 +94,15 @@ docker run -p 8003:8003 incident-manager-service
 cd services/prediction
 docker build -t prediction-service .
 docker run -p 8002:8002 -v /chemin/vers/models:/app/models prediction-service
+
+# Clerk Auth Service
+cd services/clerk-auth
+docker build -t clerk-auth-service .
+docker run -p 8005:8005 \
+  -e CLERK_PUBLISHABLE_KEY=pk_test_... \
+  -e CLERK_SECRET_KEY=sk_test_... \
+  -e CLERK_WEBHOOK_SECRET=whsec_... \
+  clerk-auth-service
 ```
 
 ## Communication entre services
@@ -145,6 +166,10 @@ curl -X POST "http://localhost:8002/api/predict" \
          │
 ┌────────┴────────┐
 │Citizen Notifier │  Port 8004
+└────────┬────────┘
+         │
+┌────────┴────────┐
+│  Clerk Auth     │  Port 8005
 └─────────────────┘
 ```
 
@@ -155,4 +180,27 @@ Chaque service expose un endpoint `/health` pour vérifier son état:
 - http://localhost:8002/health
 - http://localhost:8003/health
 - http://localhost:8004/health
+- http://localhost:8005/health
+
+## Authentification
+
+Pour utiliser l'authentification Clerk dans vos appels API, ajoutez le header:
+
+```
+Authorization: Bearer <clerk_token>
+```
+
+Exemple:
+```bash
+curl -X POST "http://localhost:8002/api/predict" \
+  -H "Authorization: Bearer your_clerk_token" \
+  -H "Content-Type: application/json" \
+  -d '{...}'
+```
+
+Pour vérifier un token:
+```bash
+curl -X POST "http://localhost:8005/api/auth/verify-token" \
+  -H "Authorization: Bearer your_clerk_token"
+```
 
