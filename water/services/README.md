@@ -37,6 +37,23 @@ Service d'authentification et d'autorisation utilisant Clerk.
 - **Dossier:** `clerk-auth/`
 - **Documentation:** http://localhost:8005/docs
 
+### 6. Kafka Consumer Service (Port 8006)
+Service pour consommer les messages du topic Kafka `water-prediction`.
+- **Dossier:** `kafka-consumer/`
+- **Documentation:** http://localhost:8006/docs
+- **Kafka Topic:** `water-prediction`
+- **Kafka Bootstrap Servers:** `54.226.8.25:9092`
+
+### 7. Data Acquisition Service (Port 8007)
+Service d'acquisition de données de qualité d'eau depuis différentes sources (base de données, capteurs, APIs).
+- **Dossier:** `data-acquisition/`
+- **Documentation:** http://localhost:8007/docs
+
+### 8. Quality Analysis Service (Port 8008)
+Service d'analyse de qualité d'eau avec statistiques, détection d'anomalies et recommandations.
+- **Dossier:** `quality-analysis/`
+- **Documentation:** http://localhost:8008/docs
+
 ## Lancer tous les services
 
 ### Avec Docker Compose
@@ -69,6 +86,14 @@ cd services/clerk-auth
 export CLERK_PUBLISHABLE_KEY=pk_test_...
 export CLERK_SECRET_KEY=sk_test_...
 export CLERK_WEBHOOK_SECRET=whsec_...
+python main.py
+
+# Data Acquisition Service
+cd services/data-acquisition
+python main.py
+
+# Quality Analysis Service
+cd services/quality-analysis
 python main.py
 ```
 
@@ -103,6 +128,16 @@ docker run -p 8005:8005 \
   -e CLERK_SECRET_KEY=sk_test_... \
   -e CLERK_WEBHOOK_SECRET=whsec_... \
   clerk-auth-service
+
+# Data Acquisition Service
+cd services/data-acquisition
+docker build -t data-acquisition-service .
+docker run -p 8007:8007 data-acquisition-service
+
+# Quality Analysis Service
+cd services/quality-analysis
+docker build -t quality-analysis-service .
+docker run -p 8008:8008 quality-analysis-service
 ```
 
 ## Communication entre services
@@ -149,6 +184,16 @@ curl -X POST "http://localhost:8002/api/predict" \
   }'
 ```
 
+5. **Acquérir des données:**
+```bash
+curl -X GET "http://localhost:8007/api/acquire/database?zone_name=Zone%201&limit=50"
+```
+
+6. **Analyser la qualité:**
+```bash
+curl -X GET "http://localhost:8008/api/analyze/zone/Zone%201?days=30&include_anomalies=true"
+```
+
 ## Architecture
 
 ```
@@ -170,6 +215,14 @@ curl -X POST "http://localhost:8002/api/predict" \
          │
 ┌────────┴────────┐
 │  Clerk Auth     │  Port 8005
+└────────┬────────┘
+         │
+┌────────┴────────┐
+│Data Acquisition │  Port 8007
+└────────┬────────┘
+         │
+┌────────┴────────┐
+│Quality Analysis │  Port 8008
 └─────────────────┘
 ```
 
@@ -181,6 +234,9 @@ Chaque service expose un endpoint `/health` pour vérifier son état:
 - http://localhost:8003/health
 - http://localhost:8004/health
 - http://localhost:8005/health
+- http://localhost:8006/health
+- http://localhost:8007/health
+- http://localhost:8008/health
 
 ## Authentification
 

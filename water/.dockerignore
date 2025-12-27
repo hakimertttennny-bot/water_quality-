@@ -1,69 +1,43 @@
-# Python
+# Fichiers et dossiers à ignorer lors du build Docker
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
+*.pyc
+*.pyo
+*.pyd
 .Python
-env/
-venv/
-ENV/
-.venv
-
-# Streamlit
-# .streamlit/  # Commenté pour inclure la configuration Streamlit
-
-# IDE
+*.so
+*.egg
+*.egg-info
+dist/
+build/
+.cache/
+.pytest_cache/
+.coverage
+htmlcov/
+.env
+.env.local
+*.log
+*.sqlite
+*.db
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# OS
-.DS_Store
-Thumbs.db
+# Garder models/ et shared/ car ils sont nécessaires
+!models/
+!shared/
 
-# Git
-.git/
-.gitignore
-
-# Docker
-Dockerfile
-.dockerignore
-docker-compose.yml
-
-# Documentation
-*.md
-README*
-
-# Logs
-*.log
-
-# CatBoost temporary files
+# Ignorer les fichiers temporaires de catboost
 catboost_info/
-*.tsv
 
-# CSV files - Exclure les gros fichiers CSV (ils seront montés via volumes)
+# Ignorer les scripts (non nécessaires dans le conteneur)
+scripts/
+
+# Ignorer les fichiers de données CSV (trop volumineux)
 *.csv
 
-# Images - Exclure les images (elles seront montées via volumes)
-images/
-
-# Fichiers de documentation et scripts non essentiels
-*.md
-DOCKER_*.md
-QUICK_START.md
-build-and-push.*
-docker-compose.hub.yml
-
-# Fichiers de développement
-analyze_feature_importance.py
-clean_data.py
-clear_streamlit_cache.py
-train_model*.py
-update_database_for_images.py
-run_app.py
-start_api.py
-api.py
-
-
+# Ignorer les fichiers SQL (non nécessaires dans le conteneur)
+*.sql

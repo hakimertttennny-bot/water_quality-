@@ -32,8 +32,20 @@ services:
       - "8001:8001"
     environment:
       - PORT=8001
+      - MODELS_DIR=/app/models
+      - INCIDENT_MANAGER_SERVICE_HOST=incident-manager
+      - INCIDENT_MANAGER_SERVICE_PORT=8003
+      - NOTIFICATION_SERVICE_HOST=citizen-notifier
+      - NOTIFICATION_SERVICE_PORT=8004
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-54.226.8.25:9092}
+      - KAFKA_TOPIC=${KAFKA_TOPIC:-claims.WQD}
+    volumes:
+      - ./models:/app/models
     networks:
       - water_quality_network
+    depends_on:
+      - incident-manager
+      - citizen-notifier
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 30s
@@ -129,6 +141,34 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+
+  # Microservice: Quality Analysis Service
+  quality-analysis:
+    build:
+      context: ./services/quality-analysis
+      dockerfile: Dockerfile
+    container_name: quality-analysis-service
+    restart: unless-stopped
+    ports:
+      - "8008:8008"
+    environment:
+      - PORT=8008
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_USER=root
+      - DB_PASSWORD=rootpassword
+      - DB_NAME=water_quality_db
+    networks:
+      - water_quality_network
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
 volumes:
   mysql_data:

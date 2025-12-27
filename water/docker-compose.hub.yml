@@ -1,7 +1,15 @@
 version: '3.8'
 
-# Exemple de docker-compose.yml utilisant l'image Docker Hub
+# Docker Compose utilisant les images Docker Hub
+# Pour utiliser ce fichier, vous devez d'abord construire et pousser les images avec build-and-push-all.ps1
+# Usage: docker-compose -f docker-compose.hub.yml up -d
+
+# Configuration Docker Hub (à modifier selon vos besoins)
 # Remplacez 'votre-username' par votre nom d'utilisateur Docker Hub
+# Remplacez 'wq-microservice' par le préfixe que vous avez utilisé lors du build
+x-docker-hub-config: &docker-hub-config
+  docker_username: rydr517  # Changez ceci
+  image_prefix: wq-microservice  # Changez ceci si vous avez utilisé un autre préfixe
 
 services:
   # Service MySQL pour la base de données
@@ -16,6 +24,7 @@ services:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
+      - ./water_quality_db.sql:/docker-entrypoint-initdb.d/water_quality_db.sql
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
       interval: 10s
@@ -26,12 +35,7 @@ services:
 
   # Service Streamlit Application - Utilise l'image Docker Hub
   streamlit-app:
-    # Utiliser l'image depuis Docker Hub au lieu de construire localement
-    image: votre-username/water-quality-app:latest
-    # Commenter la section build si vous utilisez l'image Docker Hub
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-streamlit:latest
     container_name: water_quality_app
     restart: unless-stopped
     ports:
@@ -42,32 +46,176 @@ services:
       - DB_USER=root
       - DB_PASSWORD=rootpassword
       - DB_PORT=3306
+      - NOTIFICATION_SERVICE_HOST=citizen-notifier-service
+      - CLERK_AUTH_SERVICE_HOST=clerk-auth-service
+      - DATA_SIMULATION_SERVICE_HOST=data-simulation-service
+      - INCIDENT_MANAGER_SERVICE_HOST=incident-manager-service
+      - QUALITY_ANALYSIS_SERVICE_HOST=quality-analysis-service
     volumes:
       # Monter les modèles et images pour persistance
       - ./models:/app/models
       - ./images:/app/images
       # Optionnel: monter les CSV si nécessaire
       - ./water_potability.csv:/app/water_potability.csv
+      # Monter shared pour les modules Python
+      - ./shared:/app/shared
     depends_on:
       mysql:
+        condition: service_healthy
+      citizen-notifier:
+        condition: service_healthy
+      data-simulation:
+        condition: service_healthy
+      incident-manager:
+        condition: service_healthy
+      quality-analysis:
         condition: service_healthy
     networks:
       - water_quality_network
 
+  # Microservice: Data Simulation Service - Utilise l'image Docker Hub
+  data-simulation:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-data-simulation:latest
+    container_name: data-simulation-service
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - PORT=8001
+      - MODELS_DIR=/app/models
+      - INCIDENT_MANAGER_SERVICE_HOST=incident-manager-service
+      - INCIDENT_MANAGER_SERVICE_PORT=8003
+      - NOTIFICATION_SERVICE_HOST=citizen-notifier-service
+      - NOTIFICATION_SERVICE_PORT=8004
+      - KAFKA_BOOTSTRAP_SERVERS=${KAFKA_BOOTSTRAP_SERVERS:-54.226.8.25:9092}
+      - KAFKA_TOPIC=${KAFKA_TOPIC:-claims.WQD}
+    volumes:
+      - ./models:/app/models
+    depends_on:
+      incident-manager:
+        condition: service_healthy
+      citizen-notifier:
+        condition: service_healthy
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Incident Manager Service - Utilise l'image Docker Hub
+  incident-manager:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-incident-manager:latest
+    container_name: incident-manager-service
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      - PORT=8003
+    volumes:
+      - incident_reports:/app/incident_reports
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Citizen Notifier Service - Utilise l'image Docker Hub
+  citizen-notifier:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-citizen-notifier:latest
+    container_name: citizen-notifier-service
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    environment:
+      - PORT=8004
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Prediction Service - Utilise l'image Docker Hub
+  prediction:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-prediction:latest
+    container_name: prediction-service
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      - PORT=8002
+      - MODELS_PATH=/app/models
+    volumes:
+      - ./models:/app/models
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Clerk Authentication Service - Utilise l'image Docker Hub
+  clerk-auth:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-clerk-auth:latest
+    container_name: clerk-auth-service
+    restart: unless-stopped
+    ports:
+      - "8005:8005"
+    environment:
+      - PORT=8005
+      - CLERK_PUBLISHABLE_KEY=${CLERK_PUBLISHABLE_KEY}
+      - CLERK_SECRET_KEY=${CLERK_SECRET_KEY}
+      - CLERK_WEBHOOK_SECRET=${CLERK_WEBHOOK_SECRET}
+      - CLERK_API_URL=${CLERK_API_URL:-https://api.clerk.com/v1}
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Quality Analysis Service - Utilise l'image Docker Hub
+  quality-analysis:
+    image: ${DOCKER_USERNAME:-rydr517}/${IMAGE_PREFIX:-wq-microservice}-quality-analysis:latest
+    container_name: quality-analysis-service
+    restart: unless-stopped
+    ports:
+      - "8008:8008"
+    environment:
+      - PORT=8008
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_USER=root
+      - DB_PASSWORD=rootpassword
+      - DB_NAME=water_quality_db
+    networks:
+      - water_quality_network
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
 volumes:
   mysql_data:
+  incident_reports:
 
 networks:
   water_quality_network:
     driver: bridge
-
-
-
-
-
-
-
-
-
-
-

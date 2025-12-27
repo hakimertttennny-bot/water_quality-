@@ -9,7 +9,11 @@ RUN apt-get update && apt-get install -y \
 
 # Copier et installer les dépendances Python
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+
+# Installer les dépendances avec timeout augmenté et retry
+# Ne pas mettre à jour pip pour éviter les timeouts (version 24.0 est suffisante)
+RUN pip install --no-cache-dir --default-timeout=300 --retries=10 -r requirements.txt || \
+    (sleep 5 && pip install --no-cache-dir --default-timeout=300 --retries=10 -r requirements.txt)
 
 # Copier le code de l'application
 COPY main.py .

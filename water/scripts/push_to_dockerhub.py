@@ -15,14 +15,35 @@ DOCKER_USERNAME = "rydr517"
 REPOSITORY_NAME = "water-prediction"
 
 # Images à pousser avec leurs tags
+# Note: Les noms locaux doivent correspondre aux noms des images construites par docker-compose
 IMAGES = [
     {
-        "local": "water-streamlit-app:latest",
-        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-streamlit:latest"
+        "name": "streamlit-app",
+        "local": "water-streamlit-app",  # Nom généré par docker-compose
+        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-streamlit:latest",
+        "context": ".",  # Répertoire de build
+        "dockerfile": "Dockerfile"
     },
     {
-        "local": "water-citizen-notifier:latest",
-        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-citizen-notifier:latest"
+        "name": "data-simulation",
+        "local": "water-data-simulation",  # Nom généré par docker-compose
+        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-data-simulation:latest",
+        "context": "./services/data-simulation",
+        "dockerfile": "Dockerfile"
+    },
+    {
+        "name": "incident-manager",
+        "local": "water-incident-manager",  # Nom généré par docker-compose
+        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-incident-manager:latest",
+        "context": "./services/incident-manager",
+        "dockerfile": "Dockerfile"
+    },
+    {
+        "name": "citizen-notifier",
+        "local": "water-citizen-notifier",  # Nom généré par docker-compose
+        "remote": f"{DOCKER_USERNAME}/{REPOSITORY_NAME}-citizen-notifier:latest",
+        "context": "./services/citizen-notifier",
+        "dockerfile": "Dockerfile"
     }
 ]
 
@@ -43,6 +64,12 @@ def run_command(cmd, description):
         if e.stderr:
             print(f"Erreur detaillee: {e.stderr}")
         return False
+
+def build_image(context, dockerfile, image_name):
+    """Construire une image Docker"""
+    dockerfile_path = f"{context}/{dockerfile}" if context != "." else dockerfile
+    cmd = ["docker", "build", "-t", image_name, "-f", dockerfile_path, context]
+    return run_command(cmd, f"Construction de l'image: {image_name}")
 
 def tag_image(local_image, remote_image):
     """Taguer une image Docker"""
@@ -75,13 +102,46 @@ def main():
         print("Assurez-vous que Docker est en cours d'execution.")
         return False
     
-    # Taguer et pousser chaque image
+    # Construire, taguer et pousser chaque image
     success_count = 0
     for image_info in IMAGES:
+        image_name = image_info["name"]
         local_image = image_info["local"]
         remote_image = image_info["remote"]
+        context = image_info.get("context", ".")
+        dockerfile = image_info.get("dockerfile", "Dockerfile")
         
-        print(f"\n\nTraitement de l'image: {local_image}")
+        print(f"\n\n{'='*60}")
+        print(f"Traitement de l'image: {image_name}")
+        print(f"{'='*60}")
+        
+        # Construire l'image si nécessaire
+        # Option 1: Utiliser docker-compose pour construire (recommandé)
+        print(f"[INFO] Construction avec docker-compose pour {image_name}...")
+        compose_cmd = ["docker-compose", "build", image_name]
+        compose_result = subprocess.run(compose_cmd, capture_output=True, text=True)
+        
+        if compose_result.returncode != 0:
+            print(f"[ATTENTION] docker-compose build a echoue, tentative de build direct...")
+            # Option 2: Build direct si docker-compose échoue
+            if not build_image(context, dockerfile, local_image):
+                print(f"[ERREUR] Echec de la construction de {local_image}")
+                continue
+        else:
+            print(f"[OK] Image construite avec succes via docker-compose")
+        
+        # Vérifier que l'image existe maintenant
+        check_cmd = ["docker", "images", "-q", local_image]
+        check_result = subprocess.run(check_cmd, capture_output=True, text=True)
+        
+        if not check_result.stdout.strip():
+            print(f"[ERREUR] L'image {local_image} n'existe pas apres la construction")
+            print(f"[INFO] Verifiez que docker-compose a bien construit l'image")
+            print(f"[INFO] Vous pouvez construire manuellement avec: docker-compose build {image_name}")
+            print(f"[INFO] Ou verifier les images avec: docker images | grep {image_name}")
+            continue
+        else:
+            print(f"[OK] Image {local_image} trouvee et prete pour le taggage")
         
         # Taguer l'image
         if not tag_image(local_image, remote_image):

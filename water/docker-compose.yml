@@ -39,7 +39,12 @@ services:
       - CLERK_AUTH_SERVICE_HOST=clerk-auth-service
       - DATA_SIMULATION_SERVICE_HOST=data-simulation-service
       - INCIDENT_MANAGER_SERVICE_HOST=incident-manager-service
+      - QUALITY_ANALYSIS_SERVICE_HOST=quality-analysis-service
     volumes:
+      # Monter app.py pour développement (pas besoin de rebuild)
+      - ./app.py:/app/app.py
+      # Monter shared pour développement
+      - ./shared:/app/shared
       # Monter les modèles et images pour persistance
       - ./models:/app/models
       - ./images:/app/images
@@ -68,6 +73,20 @@ services:
       - "8001:8001"
     environment:
       - PORT=8001
+      - MODELS_DIR=/app/models
+      - INCIDENT_MANAGER_SERVICE_HOST=incident-manager-service
+      - INCIDENT_MANAGER_SERVICE_PORT=8003
+      - NOTIFICATION_SERVICE_HOST=citizen-notifier-service
+      - NOTIFICATION_SERVICE_PORT=8004
+      - KAFKA_BOOTSTRAP_SERVERS=54.226.8.25:9092
+      - KAFKA_TOPIC=claims.WQD
+    volumes:
+      - ./models:/app/models
+    depends_on:
+      incident-manager:
+        condition: service_healthy
+      citizen-notifier:
+        condition: service_healthy
     networks:
       - water_quality_network
     healthcheck:
@@ -118,6 +137,81 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+
+  # Microservice: Prediction Service
+  prediction:
+    build:
+      context: ./services/prediction
+      dockerfile: Dockerfile
+    container_name: prediction-service
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      - PORT=8002
+      - MODELS_PATH=../../models
+    volumes:
+      - ./models:/app/models
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Clerk Authentication Service
+  clerk-auth:
+    build:
+      context: ./services/clerk-auth
+      dockerfile: Dockerfile
+    container_name: clerk-auth-service
+    restart: unless-stopped
+    ports:
+      - "8005:8005"
+    environment:
+      - PORT=8005
+      - CLERK_PUBLISHABLE_KEY=${CLERK_PUBLISHABLE_KEY}
+      - CLERK_SECRET_KEY=${CLERK_SECRET_KEY}
+      - CLERK_WEBHOOK_SECRET=${CLERK_WEBHOOK_SECRET}
+      - CLERK_API_URL=${CLERK_API_URL:-https://api.clerk.com/v1}
+    networks:
+      - water_quality_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Microservice: Quality Analysis Service
+  quality-analysis:
+    build:
+      context: ./services/quality-analysis
+      dockerfile: Dockerfile
+    container_name: quality-analysis-service
+    restart: unless-stopped
+    ports:
+      - "8008:8008"
+    environment:
+      - PORT=8008
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_USER=root
+      - DB_PASSWORD=rootpassword
+      - DB_NAME=water_quality_db
+    networks:
+      - water_quality_network
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
 volumes:
   mysql_data:

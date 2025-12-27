@@ -113,6 +113,27 @@ async def health_check():
         "open_incidents": len([i for i in incidents_db if i["status"] == "Ouvert"])
     }
 
+@app.post("/api/incidents/test")
+async def test_create_incident():
+    """Endpoint de test pour vérifier que la création d'incident fonctionne"""
+    try:
+        test_incident = IncidentCreate(
+            zone_name="Zone Test",
+            description="Test de création d'incident",
+            severity=IncidentSeverity.medium
+        )
+        result = await create_incident(test_incident)
+        return {
+            "success": True,
+            "message": "Test réussi",
+            "incident": result
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Erreur: {str(e)}"
+        }
+
 @app.post("/api/incidents", response_model=IncidentResponse)
 async def create_incident(incident: IncidentCreate):
     """
@@ -121,6 +142,12 @@ async def create_incident(incident: IncidentCreate):
     Cette fonction correspond à la fonctionnalité de création d'incidents
     """
     try:
+        print(f"📥 Requête de création d'incident reçue:")
+        print(f"   - Zone: {incident.zone_name}")
+        print(f"   - Description: {incident.description[:100]}...")
+        print(f"   - Sévérité: {incident.severity}")
+        print(f"   - Zone ID: {incident.zone_id}")
+        
         incident_id = str(uuid.uuid4())
         now = datetime.now().isoformat()
         
@@ -142,10 +169,17 @@ async def create_incident(incident: IncidentCreate):
         # Sauvegarder le rapport JSON
         save_incident_report(incident_data)
         
-        print(f"🚨 NOUVEL INCIDENT créé: {incident_id} - {incident.zone_name} - Sévérité: {incident.severity.value}")
+        print(f"✅ NOUVEL INCIDENT créé: {incident_id} - {incident.zone_name} - Sévérité: {incident.severity.value}")
+        print(f"   Total incidents en base: {len(incidents_db)}")
         
         return IncidentResponse(**incident_data)
+    except ValueError as e:
+        print(f"❌ Erreur de validation: {e}")
+        raise HTTPException(status_code=400, detail=f"Erreur de validation: {str(e)}")
     except Exception as e:
+        print(f"❌ Erreur lors de la création de l'incident: {e}")
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Erreur lors de la création de l'incident: {str(e)}")
 
 @app.get("/api/incidents", response_model=List[IncidentResponse])
@@ -161,23 +195,35 @@ async def get_incidents(
     Permet de filtrer par zone, statut, sévérité
     """
     try:
+        print(f"📥 Requête GET /api/incidents reçue:")
+        print(f"   - Total incidents en mémoire: {len(incidents_db)}")
+        print(f"   - Filtres: zone_name={zone_name}, status={status}, severity={severity}, limit={limit}")
+        
         filtered_incidents = incidents_db.copy()
         
         if zone_name:
             filtered_incidents = [i for i in filtered_incidents if i["zone_name"] == zone_name]
+            print(f"   - Après filtre zone_name: {len(filtered_incidents)} incidents")
         
         if status:
             filtered_incidents = [i for i in filtered_incidents if i["status"] == status]
+            print(f"   - Après filtre status: {len(filtered_incidents)} incidents")
         
         if severity:
             filtered_incidents = [i for i in filtered_incidents if i["severity"] == severity]
+            print(f"   - Après filtre severity: {len(filtered_incidents)} incidents")
         
         # Trier par date décroissante et limiter
         filtered_incidents.sort(key=lambda x: x["created_at"], reverse=True)
         filtered_incidents = filtered_incidents[:limit]
         
+        print(f"✅ Retour de {len(filtered_incidents)} incidents")
+        
         return [IncidentResponse(**incident) for incident in filtered_incidents]
     except Exception as e:
+        print(f"❌ Erreur lors de la récupération des incidents: {e}")
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Erreur lors de la récupération des incidents: {str(e)}")
 
 @app.get("/api/incidents/{incident_id}", response_model=IncidentResponse)

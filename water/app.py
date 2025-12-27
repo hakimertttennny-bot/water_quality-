@@ -58,6 +58,30 @@ DATA_SIMULATION_SERVICE_URL = f"http://{DATA_SIMULATION_SERVICE_HOST}:8001"
 INCIDENT_MANAGER_SERVICE_HOST = os.getenv("INCIDENT_MANAGER_SERVICE_HOST", "localhost")
 INCIDENT_MANAGER_SERVICE_URL = f"http://{INCIDENT_MANAGER_SERVICE_HOST}:8003"
 
+# Configuration du service Quality Analysis
+QUALITY_ANALYSIS_SERVICE_HOST = os.getenv("QUALITY_ANALYSIS_SERVICE_HOST", "localhost")
+QUALITY_ANALYSIS_SERVICE_URL = f"http://{QUALITY_ANALYSIS_SERVICE_HOST}:8008"
+
+def _safe_float(value, default=0.0):
+    """Convertit en float en évitant les erreurs quand la valeur est None ou invalide"""
+    try:
+        if value is None:
+            return float(default)
+        return float(value)
+    except Exception:
+        return float(default)
+
+
+def _safe_int(value, default=0):
+    """Convertit en int en évitant les erreurs quand la valeur est None ou invalide"""
+    try:
+        if value is None:
+            return int(default)
+        return int(value)
+    except Exception:
+        return int(default)
+
+
 def check_port_available(port):
     """Vérifier si un port est disponible"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -88,6 +112,14 @@ def check_incident_manager_service():
     """Vérifier si le service de gestion d'incidents est accessible"""
     try:
         response = requests.get(f"{INCIDENT_MANAGER_SERVICE_URL}/health", timeout=2)
+        return response.status_code == 200
+    except:
+        return False
+
+def check_quality_analysis_service():
+    """Vérifier si le service d'analyse de qualité est accessible"""
+    try:
+        response = requests.get(f"{QUALITY_ANALYSIS_SERVICE_URL}/health", timeout=2)
         return response.status_code == 200
     except:
         return False
@@ -987,6 +1019,8 @@ def send_notification(zone_name, prediction, confidence, water_quality_status=No
         if water_quality_status is None:
             water_quality_status = "potable" if prediction == 1 else "non_potable"
         
+        # Protéger la valeur confidence (éventuellement None) avant formatage
+        confidence = _safe_float(confidence)
         message = f"Qualité de l'eau dans la zone {zone_name}: {'Potable' if prediction == 1 else 'Non Potable'} (Confiance: {confidence:.1f}%)"
         
         payload = {
@@ -1015,7 +1049,11 @@ def send_notification(zone_name, prediction, confidence, water_quality_status=No
 def simulate_water_data_via_service(include_anomaly=False, zone_name=None):
     """
     Simuler des données de qualité d'eau via le service Data Simulation
-    Fallback sur la méthode locale si le service n'est pas disponible
+    Retourne toutes les informations: données, prédiction, confiance, incidents, notifications
+    
+    Returns:
+        Dict avec 'data', 'zone_name', 'prediction', 'confidence', 'is_potable', 
+        'incident_created', 'notification_sent' ou None en cas d'erreur
     """
     # Essayer d'utiliser le service Data Simulation d'abord
     if check_data_simulation_service():
@@ -1047,16 +1085,24 @@ def simulate_water_data_via_service(include_anomaly=False, zone_name=None):
                     'Turbidity': data.get('Turbidity', 4.0)
                 }
                 print(f"✅ Données simulées via Data Simulation Service")
-                return water_data
+                # Retourner toutes les informations du service
+                return {
+                    'data': water_data,
+                    'zone_name': result.get('zone_name', zone_name),
+                    'prediction': result.get('prediction', 1),
+                    'confidence': result.get('confidence', 0.0),
+                    'is_potable': result.get('is_potable', True),
+                    'incident_created': result.get('incident_created', False),
+                    'notification_sent': result.get('notification_sent', False)
+                }
             else:
                 print(f"⚠️ Erreur Data Simulation Service: {response.status_code}")
-                raise Exception("Service returned error")
+                return None
         except Exception as e:
             print(f"⚠️ Erreur avec Data Simulation Service, fallback local: {e}")
-            # Fallback sur la méthode locale
-            pass
+            return None
     
-    # Fallback: méthode locale (ancienne)
+    # Fallback: méthode locale (ancienne) - retourne seulement les données
     is_anomaly = random.random() < 0.2 if not include_anomaly else include_anomaly
     
     if is_anomaly:
@@ -1084,7 +1130,16 @@ def simulate_water_data_via_service(include_anomaly=False, zone_name=None):
             'Turbidity': round(random.uniform(0.5, 4.0), 2)
         }
     
-    return values
+    # Retourner seulement les données pour le fallback (pas de prédiction ML)
+    return {
+        'data': values,
+        'zone_name': zone_name,
+        'prediction': 0 if is_anomaly else 1,
+        'confidence': 75.0 if is_anomaly else 85.0,
+        'is_potable': not is_anomaly,
+        'incident_created': False,
+        'notification_sent': False
+    }
 
 def get_simulated_data_history(limit=100, zone_name=None):
     """
@@ -1140,42 +1195,45 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
     critical_issues = []
     severity = "medium"  # Par défaut medium
     
+    # Normaliser confidence et convertir valeurs numériques afin d'éviter TypeErrors
+    confidence = _safe_float(confidence)
+
     # Vérifier pH (norme: 6.5-8.5)
-    ph_value = features.get('ph', features.get('pH', 7.0))
+    ph_value = _safe_float(features.get('ph', features.get('pH', 7.0)))
     if ph_value < 6.5 or ph_value > 8.5:
         critical_issues.append(f"pH hors norme ({ph_value:.2f} - norme: 6.5-8.5)")
         severity = "high"
     
     # Vérifier Turbidité (max: 5.0 NTU)
-    turbidity_value = features.get('Turbidity', features.get('turbidity', 4.0))
+    turbidity_value = _safe_float(features.get('Turbidity', features.get('turbidity', 4.0)))
     if turbidity_value > 5.0:
         critical_issues.append(f"Turbidité élevée ({turbidity_value:.2f} NTU - max: 5.0)")
         if severity != "high":
             severity = "medium"
     
     # Vérifier Solides dissous (max recommandé: 30000)
-    solids_value = features.get('Solids', features.get('solids', 20000.0))
+    solids_value = _safe_float(features.get('Solids', features.get('solids', 20000.0)))
     if solids_value > 30000.0:
         critical_issues.append(f"Solides dissous élevés ({solids_value:.0f} - max recommandé: 30000)")
         if severity != "high":
             severity = "medium"
     
     # Vérifier Carbone organique (max recommandé: 15.0)
-    organic_carbon_value = features.get('Organic_carbon', features.get('organic_carbon', 12.0))
+    organic_carbon_value = _safe_float(features.get('Organic_carbon', features.get('organic_carbon', 12.0)))
     if organic_carbon_value > 15.0:
         critical_issues.append(f"Carbone organique élevé ({organic_carbon_value:.2f} - max recommandé: 15.0)")
         if severity != "high":
             severity = "medium"
     
     # Vérifier Chloramines (max recommandé: 10.0)
-    chloramines_value = features.get('Chloramines', features.get('chloramines', 7.0))
+    chloramines_value = _safe_float(features.get('Chloramines', features.get('chloramines', 7.0)))
     if chloramines_value > 10.0:
         critical_issues.append(f"Chloramines élevées ({chloramines_value:.2f} - max recommandé: 10.0)")
         if severity != "high":
             severity = "medium"
     
     # Vérifier Conductivité (max recommandé: 1000 µS/cm)
-    conductivity_value = features.get('Conductivity', features.get('conductivity', 400.0))
+    conductivity_value = _safe_float(features.get('Conductivity', features.get('conductivity', 400.0)))
     if conductivity_value > 1000.0:
         critical_issues.append(f"Conductivité élevée ({conductivity_value:.0f} µS/cm - max recommandé: 1000)")
         if severity != "high":
@@ -1258,7 +1316,7 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
                     return None
             else:
                 print(f"❌ DB.report_incident non disponible")
-                return None
+            return None
         
         if incident_id:
             print(f"✅ Incident détecté et créé automatiquement (ID: {incident_id})")
@@ -1299,25 +1357,207 @@ def detect_and_report_incident(db, zone_id, zone_name, features, prediction, con
 # Fonctions d'authentification supprimées - sera géré par Clerk
 # TODO: Intégrer Clerk pour l'authentification
 
-def main():
-    # Vérifier le token Clerk depuis les query params
-    token = st.query_params.get('token')
-    if token and 'clerk_token' not in st.session_state:
-        # Nouveau token reçu - le vérifier
-        is_valid, user_info = verify_clerk_token(token)
-        if is_valid and user_info:
-            st.session_state['clerk_user'] = user_info
-            st.session_state['clerk_token'] = token
-            # Nettoyer l'URL en supprimant le token
+def check_clerk_authentication():
+    """Vérifier l'authentification Clerk et gérer la session"""
+    # Vérifier si l'utilisateur est déjà authentifié
+    if 'clerk_user' in st.session_state and st.session_state['clerk_user'] is not None:
+        return True
+    
+    # Vérifier le token dans les query parameters (après redirection depuis Clerk)
+    query_params = st.query_params
+    clerk_token = query_params.get("__clerk_token", None)
+    
+    if clerk_token:
+        # Vérifier le token avec le service Clerk Auth
+        valid, user = verify_clerk_token(clerk_token)
+        if valid and user:
+            st.session_state['clerk_user'] = user
+            st.session_state['clerk_token'] = clerk_token
+            # Nettoyer l'URL en retirant le token
+            new_params = dict(query_params)
+            new_params.pop("__clerk_token", None)
             st.query_params.clear()
+            for key, value in new_params.items():
+                st.query_params[key] = value
             st.rerun()
+            return True
         else:
-            # Token invalide
-            st.error("Token d'authentification invalide. Veuillez vous reconnecter.")
-            st.query_params.clear()
-    elif token and 'clerk_token' in st.session_state:
-        # Token déjà vérifié - nettoyer l'URL
-        st.query_params.clear()
+            st.error("Token Clerk invalide ou expiré. Veuillez vous reconnecter.")
+            st.session_state['clerk_user'] = None
+            st.session_state['clerk_token'] = None
+            return False
+    
+    # Si pas de token, afficher le bouton de connexion
+    return False
+
+def show_clerk_login_page():
+    """Afficher la page de connexion Clerk avec intégration directe"""
+    CLERK_PUBLISHABLE_KEY = os.getenv("CLERK_PUBLISHABLE_KEY", "")
+    
+    if not CLERK_PUBLISHABLE_KEY:
+        st.error("⚠️ Clerk n'est pas configuré")
+        st.info("""
+        **Pour configurer Clerk:**
+        
+        1. Créez un compte sur https://clerk.com
+        2. Créez une nouvelle application
+        3. Récupérez **CLERK_PUBLISHABLE_KEY** et **CLERK_SECRET_KEY**
+        4. Ajoutez-les dans `water/.env`:
+           ```
+           CLERK_PUBLISHABLE_KEY=pk_test_...
+           CLERK_SECRET_KEY=sk_test_...
+           CLERK_ENABLED=true
+           ```
+        """)
+        return
+    
+    # URL de redirection après authentification
+    import urllib.parse
+    # Obtenir l'URL actuelle de Streamlit
+    try:
+        # Essayer d'obtenir l'URL depuis les options Streamlit
+        server_address = st.get_option('server.address')
+        server_port = st.get_option('server.port')
+        if server_address == '0.0.0.0':
+            server_address = 'localhost'
+        current_url = f"http://{server_address}:{server_port}"
+    except:
+        current_url = "http://localhost:8501"
+    redirect_url = urllib.parse.quote(current_url)
+    
+    st.markdown("""
+    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 70vh; padding: 2rem;">
+        <div style="background: white; padding: 3rem; border-radius: 16px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.1); max-width: 500px; width: 100%; text-align: center;">
+            <h1 style="color: #2d3748; font-size: 2rem; margin-bottom: 0.5rem; font-weight: 600;">Water Quality Prediction</h1>
+            <p style="color: #718096; font-size: 1rem; margin-bottom: 2rem;">Système de prédiction de qualité d'eau - Tétouan</p>
+            <p style="color: #4a5568; margin-bottom: 2rem;">Connectez-vous avec Clerk pour accéder à l'application</p>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    # Intégration Clerk avec composants intégrés dans Streamlit
+    st.markdown(f"""
+    <script src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js"></script>
+    <div id="clerk-sign-in" style="display: flex; justify-content: center; margin: 2rem 0;"></div>
+    <script>
+        (async function() {{
+            try {{
+                const CLERK_KEY = '{CLERK_PUBLISHABLE_KEY}';
+                const REDIRECT_URL = '{current_url}';
+                
+                // Initialiser Clerk
+                window.clerk = new Clerk(CLERK_KEY);
+                await window.clerk.load();
+                
+                // Fonction pour obtenir le token et rediriger
+                async function getTokenAndRedirect() {{
+                    try {{
+                        if (window.clerk.user) {{
+                            const session = await window.clerk.session;
+                            if (session) {{
+                                const token = await session.getToken();
+                                window.location.href = REDIRECT_URL + '?__clerk_token=' + encodeURIComponent(token);
+                            }}
+                        }}
+                    }} catch (err) {{
+                        console.error('Erreur token:', err);
+                    }}
+                }}
+                
+                // Si l'utilisateur est déjà connecté
+                if (window.clerk.user) {{
+                    await getTokenAndRedirect();
+                    return;
+                }}
+                
+                // Vérifier si on revient d'une redirection Clerk (dans le hash)
+                if (window.location.hash && window.location.hash.includes('__clerk')) {{
+                    setTimeout(() => getTokenAndRedirect(), 1000);
+                    return;
+                }}
+                
+                // Créer le composant de connexion Clerk
+                const signInDiv = document.getElementById('clerk-sign-in');
+                
+                // Utiliser l'API Clerk pour monter le composant Sign In
+                try {{
+                    // Méthode moderne : utiliser mountSignIn si disponible
+                    if (typeof window.clerk.mountSignIn === 'function') {{
+                        await window.clerk.mountSignIn(signInDiv, {{
+                            redirectUrl: REDIRECT_URL
+                        }});
+                    }} else if (window.clerk.client && window.clerk.client.signIn) {{
+                        // Méthode alternative
+                        window.clerk.client.signIn.mount(signInDiv);
+                    }} else {{
+                        // Fallback : créer un bouton de redirection
+                        createSignInButton();
+                    }}
+                    
+                    // Écouter les événements de session
+                    window.clerk.addListener(async (event) => {{
+                        if (event.type === 'session:created') {{
+                            await getTokenAndRedirect();
+                        }}
+                    }});
+                }} catch (mountError) {{
+                    console.error('Erreur montage composant:', mountError);
+                    createSignInButton();
+                }}
+                
+                // Fonction pour créer un bouton de connexion
+                function createSignInButton() {{
+                    signInDiv.innerHTML = `
+                        <button onclick="redirectToSignIn()" 
+                                style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
+                                       color: white; padding: 16px 32px; border: none; 
+                                       border-radius: 10px; font-size: 18px; cursor: pointer; 
+                                       font-weight: 600; box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+                                       transition: transform 0.2s;"
+                                onmouseover="this.style.transform='translateY(-2px)'"
+                                onmouseout="this.style.transform='translateY(0)'">
+                            🔐 Se connecter avec Clerk
+                        </button>
+                    `;
+                    
+                    window.redirectToSignIn = async function() {{
+                        try {{
+                            if (window.clerk && window.clerk.redirectToSignIn) {{
+                                await window.clerk.redirectToSignIn({{
+                                    redirectUrl: REDIRECT_URL
+                                }});
+                            }} else {{
+                                // Redirection directe vers la page de connexion Clerk
+                                window.location.href = 'https://accounts.clerk.dev/sign-in';
+                            }}
+                        }} catch (err) {{
+                            console.error('Erreur redirection:', err);
+                            window.location.href = REDIRECT_URL;
+                        }}
+                    }};
+                }}
+                
+            }} catch (error) {{
+                console.error('Erreur Clerk:', error);
+                document.getElementById('clerk-sign-in').innerHTML = 
+                    '<div style="color: #dc2626; padding: 1rem; background: #fee2e2; border-radius: 8px; text-align: center;">' +
+                    'Erreur lors du chargement de Clerk. Veuillez réessayer.<br>' +
+                    '<button onclick="location.reload()" style="margin-top: 10px; padding: 8px 16px; background: #dc2626; color: white; border: none; border-radius: 4px; cursor: pointer;">Recharger</button>' +
+                    '</div>';
+            }}
+        }})();
+    </script>
+    """, unsafe_allow_html=True)
+
+def main():
+    # Intégration Clerk - Vérifier l'authentification
+    CLERK_ENABLED = os.getenv("CLERK_ENABLED", "false").lower() == "true"
+    
+    if CLERK_ENABLED:
+        # Vérifier l'authentification
+        if not check_clerk_authentication():
+            show_clerk_login_page()
+            st.stop()  # Arrêter l'exécution si non authentifié
     
     # La sidebar est gérée nativement par Streamlit - pas besoin de code complexe
   
@@ -1416,6 +1656,35 @@ def main():
     
     
     # Sidebar avec design moderne
+    # Afficher les informations utilisateur si connecté avec Clerk
+    if CLERK_ENABLED and check_user_login():
+        user = st.session_state.get('clerk_user')
+        if user:
+            st.sidebar.markdown("""
+            <div style="padding: 1rem 0 1rem 0; border-bottom: 2px solid #e2e8f0; margin-bottom: 1rem;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <div style="width: 40px; height: 40px; border-radius: 50%; background: linear-gradient(135deg, #2d8659 0%, #1e6b47 100%); display: flex; align-items: center; justify-content: center; color: white; font-weight: 600;">
+                        {initials}
+                    </div>
+                    <div>
+                        <div style="font-weight: 600; color: #2d3748; font-size: 0.95rem;">{name}</div>
+                        <div style="font-size: 0.8rem; color: #718096;">{email}</div>
+                    </div>
+                </div>
+            </div>
+            """.format(
+                initials=(user.get('first_name', '')[:1] + user.get('last_name', '')[:1]).upper() or user.get('email', 'U')[0].upper(),
+                name=(user.get('first_name', '') + ' ' + user.get('last_name', '')).strip() or user.get('username', 'Utilisateur'),
+                email=user.get('email', '')
+            ), unsafe_allow_html=True)
+            
+            # Bouton de déconnexion
+            if st.sidebar.button("🚪 Déconnexion", use_container_width=True, key="logout_btn"):
+                st.session_state['clerk_user'] = None
+                st.session_state['clerk_token'] = None
+                st.query_params.clear()
+                st.rerun()
+    
     st.sidebar.markdown("""
     <div style="padding: 1rem 0 2rem 0;">
         <h2 style="color: #2d3748; margin-bottom: 1.5rem; font-size: 1.3rem; font-weight: 600; padding-bottom: 1rem; border-bottom: 2px solid #e2e8f0;">
@@ -1424,76 +1693,10 @@ def main():
     </div>
     """, unsafe_allow_html=True)
     
-    # Afficher le statut utilisateur Clerk
-    clerk_user = st.session_state.get('clerk_user')
-    user_logged_in = check_user_login()
-    admin_logged_in = check_admin_login()
+    # Section Clerk retirée - authentification désactivée
     
-    if clerk_user:
-        user_name = clerk_user.get('first_name') or clerk_user.get('email', 'Utilisateur')
-        user_email = clerk_user.get('email', '')
-        st.sidebar.markdown(f"""
-        <div style="background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid #667eea;">
-            <p style="color: #667eea; margin: 0 0 0.5rem 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Connecté avec Clerk</p>
-            <p style="color: #2d3748; margin: 0; font-weight: 600; font-size: 1rem;">{user_name}</p>
-            <p style="color: #718096; margin: 0.25rem 0 0 0; font-size: 0.85rem;">{user_email}</p>
-            {f'<p style="color: #667eea; margin: 0.5rem 0 0 0; font-size: 0.85rem; font-weight: 600;">Administrateur</p>' if admin_logged_in else ''}
-        </div>
-        """, unsafe_allow_html=True)
-        
-        if st.sidebar.button("Déconnexion", use_container_width=True, key="logout_btn"):
-            st.session_state['clerk_user'] = None
-            st.session_state['clerk_token'] = None
-            st.query_params.clear()
-            st.success("Déconnecté avec succès!")
-            st.rerun()
-    else:
-        # Section de connexion Clerk
-        st.sidebar.markdown("""
-        <div style="background: linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid #dc2626;">
-            <p style="color: #dc2626; margin: 0 0 0.5rem 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Non connecté</p>
-            <p style="color: #718096; margin: 0; font-size: 0.85rem;">Connectez-vous pour accéder à toutes les fonctionnalités</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        # Bouton de connexion avec lien utilisant st.link_button
-        clerk_login_url = "http://localhost:5173"
-        st.sidebar.link_button("Se connecter avec Clerk", clerk_login_url, use_container_width=True, type="primary")
-    
-    # Afficher le statut des services microservices
+    # Vérifier le statut du service de notifications pour le dépannage uniquement (sans affichage dans la sidebar)
     notification_status = check_notification_service()
-    data_sim_status = check_data_simulation_service()
-    incident_mgr_status = check_incident_manager_service()
-    
-    # Service de Notifications
-    status_color = "#2d8659" if notification_status else "#dc2626"
-    status_text_notif = "Disponible" if notification_status else "Non disponible"
-    st.sidebar.markdown(f"""
-    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if notification_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; border-left: 3px solid {status_color};">
-        <p style="color: {status_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service de Notifications</p>
-        <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{status_text_notif} (Port {NOTIFICATION_SERVICE_PORT})</p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-    # Service Data Simulation
-    data_sim_color = "#2d8659" if data_sim_status else "#dc2626"
-    data_sim_text = "Disponible" if data_sim_status else "Non disponible"
-    st.sidebar.markdown(f"""
-    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if data_sim_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; border-left: 3px solid {data_sim_color};">
-        <p style="color: {data_sim_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service Data Simulation</p>
-        <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{data_sim_text} (Port 8001)</p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-    # Service Incident Manager
-    incident_mgr_color = "#2d8659" if incident_mgr_status else "#dc2626"
-    incident_mgr_text = "Disponible" if incident_mgr_status else "Non disponible"
-    st.sidebar.markdown(f"""
-    <div style="background: {'linear-gradient(135deg, #2d865915 0%, #1e6b4715 100%)' if incident_mgr_status else 'linear-gradient(135deg, #dc262615 0%, #b91c1c15 100%)'}; padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; border-left: 3px solid {incident_mgr_color};">
-        <p style="color: {incident_mgr_color}; margin: 0; font-weight: 600; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px;">Service Incident Manager</p>
-        <p style="color: #718096; margin: 0.5rem 0 0 0; font-size: 0.85rem;">{incident_mgr_text} (Port 8003)</p>
-    </div>
-    """, unsafe_allow_html=True)
     
     if not notification_status:
         with st.sidebar.expander("Dépannage", expanded=False):
@@ -1558,6 +1761,10 @@ def main():
     
     if st.sidebar.button("Incidents", use_container_width=True, key="nav_incidents", type="primary" if st.session_state.get('current_page') == "Incidents" else "secondary"):
         st.session_state['current_page'] = "Incidents"
+        st.rerun()
+    
+    if st.sidebar.button("Analyse de Qualité", use_container_width=True, key="nav_analysis", type="primary" if st.session_state.get('current_page') == "Quality Analysis" else "secondary"):
+        st.session_state['current_page'] = "Quality Analysis"
         st.rerun()
     
     # Bouton Administration - accessible à tous pour l'instant (sera restreint avec Clerk)
@@ -1744,7 +1951,7 @@ def main():
             else:
                 st.info("Aucune donnée disponible dans la base de données. Commencez par ajouter des zones et des enregistrements.")
         else:
-            st.warning("⚠️ Connexion à la base de données non disponible. Les statistiques ne peuvent pas être affichées.")
+            st.warning("Connexion à la base de données non disponible. Les statistiques ne peuvent pas être affichées.")
             st.info("Configurez MySQL pour voir les statistiques en temps réel.")
         
         # Introduction Section
@@ -2135,13 +2342,8 @@ def main():
         </div>
         """, unsafe_allow_html=True)
         
-        # Vérifier la disponibilité des services
+        # Vérifier la disponibilité des services (sans affichage dans la sidebar)
         data_sim_available = check_data_simulation_service()
-        
-        # Afficher le statut des services
-        if not data_sim_available:
-            st.sidebar.warning("⚠️ Service Data Simulation non disponible - utilisation du fallback local")
-            st.sidebar.info("Pour démarrer: `cd services/data-simulation && python main.py`")
         
         # Fallback: Importer le module de simulation local si le service n'est pas disponible
         simulate_module = None
@@ -2190,46 +2392,33 @@ def main():
             
             # 1. Simuler les données via le service Data Simulation ou fallback local
             if data_sim_available:
-                # Utiliser le service Data Simulation
-                water_data = simulate_water_data_via_service(include_anomaly=force_anomaly, zone_name=zone_selected)
+                # Utiliser le service Data Simulation (retourne maintenant toutes les infos)
+                service_result = simulate_water_data_via_service(include_anomaly=force_anomaly, zone_name=zone_selected)
                 
-                # Préparer les features pour l'analyse
-                features = {
-                    'ph': water_data['ph'],
-                    'Hardness': water_data['Hardness'],
-                    'Solids': water_data['Solids'],
-                    'Chloramines': water_data['Chloramines'],
-                    'Sulfate': water_data['Sulfate'],
-                    'Conductivity': water_data['Conductivity'],
-                    'Organic_carbon': water_data['Organic_carbon'],
-                    'Trihalomethanes': water_data['Trihalomethanes'],
-                    'Turbidity': water_data['Turbidity']
+                if not service_result:
+                    st.error("Erreur lors de la simulation via le service")
+                    st.stop()
+                
+                # Extraire les données et résultats du service
+                water_data = service_result.get('data', {})
+                service_prediction = service_result.get('prediction', 1)
+                service_confidence = service_result.get('confidence', 0.0)
+                service_is_potable = service_result.get('is_potable', True)
+                service_incident_created = service_result.get('incident_created', False)
+                service_notification_sent = service_result.get('notification_sent', False)
+                service_zone_name = service_result.get('zone_name', zone_selected)
+                
+                # Créer l'objet analysis à partir des résultats du service
+                analysis = {
+                    'prediction': service_prediction,
+                    'confidence': service_confidence,
+                    'status': 'Critique' if service_prediction == 0 else ('Avertissement' if service_confidence < 75 else 'Normal'),
+                    'message': f"Qualité: {'Non Potable' if service_prediction == 0 else 'Potable'} (Confiance: {service_confidence:.1f}%)",
+                    'quality_status': 'non_potable' if service_prediction == 0 else 'potable',
+                    'incident_created': service_incident_created,
+                    'notification_sent': service_notification_sent,
+                    'zone_name': service_zone_name
                 }
-                
-                # Analyser avec le modèle ML
-                if model and scaler and imputer:
-                    prediction, confidence = predict_water_quality(
-                        features, model, scaler, imputer,
-                        feature_selector, selected_features, is_optimized
-                    )
-                    
-                    # Créer l'objet analysis au format attendu
-                    analysis = {
-                        'prediction': prediction,
-                        'confidence': confidence,
-                        'status': 'Critique' if prediction == 0 else ('Avertissement' if confidence < 75 else 'Normal'),
-                        'message': f"Qualité: {'Non Potable' if prediction == 0 else 'Potable'} (Confiance: {confidence:.1f}%)",
-                        'quality_status': 'non_potable' if prediction == 0 else 'potable'
-                    }
-                else:
-                    st.error("Modèle non disponible pour l'analyse")
-                    analysis = {
-                        'prediction': 1, 
-                        'confidence': 0, 
-                        'status': 'Erreur', 
-                        'message': 'Modèle non disponible',
-                        'quality_status': 'unknown'
-                    }
                 
                 data = water_data
             else:
@@ -2240,177 +2429,66 @@ def main():
                     st.error("Aucune méthode de simulation disponible")
                     st.stop()
             
-            # Afficher les données simulées dans la sidebar
-            st.sidebar.success(f"""
-            **Données Simulées:**
-            - pH: {data['ph']}
-            - Turbidité: {data['Turbidity']} NTU
-            - Hardness: {data['Hardness']}
-            - Solids: {data['Solids']}
-            - Chloramines: {data['Chloramines']}
-            - Sulfate: {data['Sulfate']}
-            - Conductivity: {data['Conductivity']}
-            - Organic Carbon: {data['Organic_carbon']}
-            - Trihalomethanes: {data['Trihalomethanes']}
-            """)
-            
-            # 2. Afficher l'analyse (comme /analyze de quality_analyzer)
-            # Préparer les features pour la détection d'incident
-            features = {
-                'ph': data['ph'],
-                'Hardness': data['Hardness'],
-                'Solids': data['Solids'],
-                'Chloramines': data['Chloramines'],
-                'Sulfate': data['Sulfate'],
-                'Conductivity': data['Conductivity'],
-                'Organic_carbon': data['Organic_carbon'],
-                'Trihalomethanes': data['Trihalomethanes'],
-                'Turbidity': data['Turbidity']
+            # Stocker les résultats dans session_state pour affichage persistant
+            st.session_state['last_simulation'] = {
+                'data': data,
+                'analysis': analysis,
+                'timestamp': datetime.now().isoformat()
             }
             
-            # Vérifier si l'eau n'est pas potable (prediction == 0)
-            is_non_potable = analysis.get('prediction', 1) == 0
+            # Afficher les résultats de manière persistante dans la zone principale
+            st.markdown("---")
+            st.markdown("### Résultats de la Simulation")
             
-            # Vérifier les conditions critiques (pH, turbidité, etc.) - même si le modèle dit potable
-            critical_conditions = []
-            has_critical_params = False
-            
-            # Conditions critiques selon les normes de qualité d'eau
-            if data.get('ph', 7.0) < 6.5 or data.get('ph', 7.0) > 8.5:
-                critical_conditions.append(f"pH hors norme ({data.get('ph', 7.0):.2f} - norme: 6.5-8.5)")
-                has_critical_params = True
-            if data.get('Turbidity', 4.0) > 5.0:
-                critical_conditions.append(f"Turbidité élevée ({data.get('Turbidity', 4.0):.2f} NTU - max: 5.0)")
-                has_critical_params = True
-            if data.get('Solids', 20000.0) > 30000.0:
-                critical_conditions.append(f"Solides dissous élevés ({data.get('Solids', 20000.0):.0f} - max recommandé: 30000)")
-                has_critical_params = True
-            if data.get('Organic_carbon', 12.0) > 15.0:
-                critical_conditions.append(f"Carbone organique élevé ({data.get('Organic_carbon', 12.0):.2f} - max recommandé: 15.0)")
-                has_critical_params = True
-            if data.get('Chloramines', 7.0) > 10.0:
-                critical_conditions.append(f"Chloramines élevées ({data.get('Chloramines', 7.0):.2f} - max recommandé: 10.0)")
-                has_critical_params = True
-            if data.get('Conductivity', 400.0) > 1000.0:
-                critical_conditions.append(f"Conductivité élevée ({data.get('Conductivity', 400.0):.0f} µS/cm - max recommandé: 1000)")
-                has_critical_params = True
-            
-            # Déterminer si les conditions sont mauvaises (eau non potable OU paramètres hors normes)
-            conditions_not_good = is_non_potable or has_critical_params
-            
-            # Afficher le statut
-            if analysis['status'] == "Critique":
-                st.sidebar.error(f"**Problème Critique:** {analysis['message']}")
-            elif analysis['status'] == "Avertissement":
-                st.sidebar.warning(f"**Attention:** {analysis['message']}")
+            # Afficher le statut de qualité de l'eau de manière visible
+            if analysis['prediction'] == 0 or not analysis.get('is_potable', True):
+                st.markdown(f"""
+                <div class="bad-quality">
+                    <h2>EAU NON POTABLE</h2>
+                    <p><strong>Zone:</strong> {analysis.get('zone_name', zone_selected or 'Non spécifiée')}</p>
+                    <p><strong>Confiance du modèle:</strong> {analysis['confidence']:.1f}%</p>
+                    <p><strong>Message:</strong> {analysis['message']}</p>
+                </div>
+                """, unsafe_allow_html=True)
             else:
-                st.sidebar.success(f"**Qualité Normale:** {analysis['message']}")
+                st.markdown(f"""
+                <div class="good-quality">
+                    <h2>EAU POTABLE</h2>
+                    <p><strong>Zone:</strong> {analysis.get('zone_name', zone_selected or 'Non spécifiée')}</p>
+                    <p><strong>Confiance du modèle:</strong> {analysis['confidence']:.1f}%</p>
+                    <p><strong>Message:</strong> {analysis['message']}</p>
+                </div>
+                """, unsafe_allow_html=True)
             
-            # Si les conditions ne sont pas bonnes, créer un incident et notifier
-            # IMPORTANT: Les incidents et notifications sont créés UNIQUEMENT lors des simulations,
-            # pas lors de l'insertion dans la base de données
-            if conditions_not_good:
-                # Afficher les paramètres critiques détectés
-                if has_critical_params:
-                    st.sidebar.warning(f"**Paramètres critiques:** {', '.join(critical_conditions)}")
-                
-                # Créer un incident et notifier directement avec les valeurs simulées, même sans zone
-                # Générer un nom aléatoire pour la zone de simulation si aucune zone n'est sélectionnée
-                if not zone_selected:
-                    # Générer un nom aléatoire pour la zone de simulation
-                    import random
-                    import string
-                    simulation_prefixes = ["Zone", "Secteur", "Quartier", "District"]
-                    simulation_suffixes = ["Nord", "Sud", "Est", "Ouest", "Centre", "Côtier", "Montagneux"]
-                    random_prefix = random.choice(simulation_prefixes)
-                    random_suffix = random.choice(simulation_suffixes)
-                    random_number = random.randint(1, 999)
-                    simulation_zone_name = f"{random_prefix} {random_suffix} {random_number}"
+            # Afficher les valeurs simulées
+            st.markdown("### Valeurs Simulées")
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("pH", f"{data['ph']:.2f}", "Norme: 6.5-8.5")
+                st.metric("Turbidité", f"{data['Turbidity']:.2f} NTU", "Max: 5.0")
+                st.metric("Hardness", f"{data['Hardness']:.1f}")
+            with col2:
+                st.metric("Solids", f"{data['Solids']:.0f}")
+                st.metric("Chloramines", f"{data['Chloramines']:.2f}")
+                st.metric("Sulfate", f"{data['Sulfate']:.1f}")
+            with col3:
+                st.metric("Conductivity", f"{data['Conductivity']:.1f}")
+                st.metric("Organic Carbon", f"{data['Organic_carbon']:.2f}")
+                st.metric("Trihalomethanes", f"{data['Trihalomethanes']:.2f}")
+            
+            # Afficher les actions (incident et notification)
+            st.markdown("### Actions Automatiques")
+            action_col1, action_col2 = st.columns(2)
+            with action_col1:
+                if analysis.get('incident_created', False):
+                    st.success("**Incident créé** - Un incident a été automatiquement créé dans le système")
                 else:
-                    simulation_zone_name = zone_selected
-                
-                if db_sim:
-                    # Créer un incident
-                    # Utiliser prediction=0 si eau non potable ou si paramètres critiques (même si modèle dit potable)
-                    prediction_for_incident = 0 if (is_non_potable or has_critical_params) else analysis['prediction']
-                    
-                    # Debug: Afficher les informations avant création
-                    st.sidebar.info(f"Debug: is_non_potable={is_non_potable}, has_critical_params={has_critical_params}, prediction={prediction_for_incident}")
-                    
-                    # Vérifier la connexion à la base de données
-                    if db_sim.connection is None or not db_sim.connection.is_connected():
-                        st.sidebar.warning("Reconnexion à la base de données...")
-                        if not db_sim.connect():
-                            st.sidebar.error("Erreur: Impossible de se connecter à la base de données")
-                        else:
-                            st.sidebar.success("Connexion à la base de données rétablie")
-                    
-                    # Créer l'incident avec ou sans zone
-                    # Si pas de zone, créer un incident avec zone_id=None ou créer une zone "Simulation"
-                    if zone_id_sim:
-                        # Zone sélectionnée - créer l'incident normalement
-                        incident_id = detect_and_report_incident(
-                            db_sim, zone_id_sim, simulation_zone_name,
-                            features, prediction_for_incident, analysis['confidence']
-                        )
-                    else:
-                        # Pas de zone sélectionnée - créer un incident avec les valeurs simulées directement
-                        # Créer une description détaillée avec les valeurs simulées
-                        values_summary = f"pH: {data['ph']:.2f}, Turbidité: {data['Turbidity']:.2f} NTU"
-                        if critical_conditions:
-                            values_summary += f", Problèmes: {', '.join(critical_conditions)}"
-                        
-                        description = f"ALERTE SIMULATION: Qualité d'eau NON POTABLE détectée. Valeurs simulées - {values_summary}. Confiance: {analysis['confidence']:.1f}%"
-                        
-                        # Créer une zone de simulation avec un nom aléatoire dans la région Tetouan
-                        try:
-                            # Vérifier si la zone existe déjà
-                            sim_zone_id = db_sim.get_zone_id(simulation_zone_name)
-                            if not sim_zone_id:
-                                # Créer une nouvelle zone de simulation dans la région Tetouan
-                                sim_zone_id = db_sim.add_zone(simulation_zone_name, "Tetouan")
-                                st.sidebar.info(f"Nouvelle zone créée: {simulation_zone_name} (Région: Tetouan)")
-                            
-                            if sim_zone_id:
-                                incident_id = detect_and_report_incident(
-                                    db_sim, int(sim_zone_id), simulation_zone_name,
-                                    features, prediction_for_incident, analysis['confidence']
-                                )
-                            else:
-                                # Si on ne peut pas créer/utiliser la zone Simulation, créer quand même la notification
-                                incident_id = None
-                                st.sidebar.warning("Incident non créé en base (pas de zone), mais notification envoyée")
-                        except Exception as e:
-                            incident_id = None
-                            st.sidebar.warning(f"Incident non créé en base: {str(e)}, mais notification envoyée")
-                    
-                    if incident_id:
-                        st.sidebar.success(f"**Incident Créé** (ID: {incident_id})")
-                    elif not zone_id_sim:
-                        st.sidebar.info("Notification envoyée avec valeurs simulées (pas d'incident en base sans zone)")
-                    
-                    # Notifier les citoyens avec les valeurs simulées
-                    # Créer un message détaillé avec les valeurs
-                    values_msg = f"Valeurs simulées - pH: {data['ph']:.2f}, Turbidité: {data['Turbidity']:.2f} NTU"
-                    if critical_conditions:
-                        values_msg += f", {', '.join(critical_conditions)}"
-                    
-                    notification_sent = send_notification(
-                        simulation_zone_name, 
-                        prediction_for_incident, 
-                        analysis['confidence'], 
-                        "non_potable"
-                    )
-                    
-                    if notification_sent:
-                        st.sidebar.info(f"**Citoyens Notifiés** - {values_msg}")
-                    else:
-                        st.sidebar.warning("Notification non envoyée (service non disponible)")
+                    st.info("**Aucun incident** - La qualité de l'eau est acceptable")
+            with action_col2:
+                if analysis.get('notification_sent', False):
+                    st.success("**Notification envoyée** - Les citoyens ont été notifiés")
                 else:
-                    st.sidebar.error("Base de données non disponible")
-            else:
-                # Conditions bonnes - pas d'incident ni de notification
-                st.sidebar.success("Aucun problème détecté - Pas d'incident créé")
+                    st.info("**Aucune notification** - Pas de problème détecté")
             
             # Ajouter au store (via service ou fallback)
             if data_sim_available:
@@ -2418,10 +2496,67 @@ def main():
                 pass
             elif simulate_module:
                 simulate_module.add_to_store(data, analysis)
-            st.rerun()
+        
+        # Afficher la dernière simulation si disponible (affichage persistant)
+        if 'last_simulation' in st.session_state:
+            last_sim = st.session_state['last_simulation']
+            st.markdown("---")
+            st.markdown("### Dernière Simulation")
+            
+            # Afficher le statut de qualité de l'eau
+            if last_sim['analysis']['prediction'] == 0 or not last_sim['analysis'].get('is_potable', True):
+                st.markdown(f"""
+                <div class="bad-quality">
+                    <h2>EAU NON POTABLE</h2>
+                    <p><strong>Zone:</strong> {last_sim['analysis'].get('zone_name', zone_selected or 'Non spécifiée')}</p>
+                    <p><strong>Confiance du modèle:</strong> {last_sim['analysis']['confidence']:.1f}%</p>
+                    <p><strong>Message:</strong> {last_sim['analysis']['message']}</p>
+                </div>
+                """, unsafe_allow_html=True)
+            else:
+                st.markdown(f"""
+                <div class="good-quality">
+                    <h2>EAU POTABLE</h2>
+                    <p><strong>Zone:</strong> {last_sim['analysis'].get('zone_name', zone_selected or 'Non spécifiée')}</p>
+                    <p><strong>Confiance du modèle:</strong> {last_sim['analysis']['confidence']:.1f}%</p>
+                    <p><strong>Message:</strong> {last_sim['analysis']['message']}</p>
+                </div>
+                """, unsafe_allow_html=True)
+            
+            # Afficher les valeurs
+            st.markdown("#### Valeurs Simulées")
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("pH", f"{last_sim['data']['ph']:.2f}", "Norme: 6.5-8.5")
+                st.metric("Turbidité", f"{last_sim['data']['Turbidity']:.2f} NTU", "Max: 5.0")
+                st.metric("Hardness", f"{last_sim['data']['Hardness']:.1f}")
+            with col2:
+                st.metric("Solids", f"{last_sim['data']['Solids']:.0f}")
+                st.metric("Chloramines", f"{last_sim['data']['Chloramines']:.2f}")
+                st.metric("Sulfate", f"{last_sim['data']['Sulfate']:.1f}")
+            with col3:
+                st.metric("Conductivity", f"{last_sim['data']['Conductivity']:.1f}")
+                st.metric("Organic Carbon", f"{last_sim['data']['Organic_carbon']:.2f}")
+                st.metric("Trihalomethanes", f"{last_sim['data']['Trihalomethanes']:.2f}")
+            
+            # Afficher les actions
+            st.markdown("#### Actions Automatiques")
+            action_col1, action_col2 = st.columns(2)
+            with action_col1:
+                if last_sim['analysis'].get('incident_created', False):
+                    st.success("**Incident créé** - Un incident a été automatiquement créé dans le système")
+                else:
+                    st.info("**Aucun incident** - La qualité de l'eau est acceptable")
+            with action_col2:
+                if last_sim['analysis'].get('notification_sent', False):
+                    st.success("**Notification envoyée** - Les citoyens ont été notifiés")
+                else:
+                    st.info("**Aucune notification** - Pas de problème détecté")
+            
+            st.markdown("---")
         
         # Affichage principal (comme WaterSense-main dashboard)
-        st.subheader("Flux de Données Temps Réel")
+        st.subheader("Historique des Simulations")
         st.info("Visualisation des indicateurs de qualité de l'eau en direct.")
         
         # Récupérer les données du store (via service ou fallback)
@@ -2517,8 +2652,6 @@ def main():
         """, unsafe_allow_html=True)
         
         try:
-            import requests
-            
             # Essayer de se connecter au service de notifications
             try:
                 response = requests.get(f"{NOTIFICATION_SERVICE_URL}/api/notifications", timeout=2)
@@ -2604,15 +2737,22 @@ def main():
                 
                 # Récupérer les incidents via le service Incident Manager ou fallback DB
                 incidents = []
-                if check_incident_manager_service():
+                service_available = check_incident_manager_service()
+                
+                if service_available:
                     try:
+                        print(f"🔍 Tentative de récupération des incidents depuis {INCIDENT_MANAGER_SERVICE_URL}/api/incidents")
                         response = requests.get(
                             f"{INCIDENT_MANAGER_SERVICE_URL}/api/incidents",
                             params={"limit": 1000},
                             timeout=5
                         )
+                        print(f"🔍 Réponse reçue: status_code={response.status_code}")
+                        
                         if response.status_code == 200:
                             incidents_data = response.json()
+                            print(f"🔍 Données reçues: {len(incidents_data)} incidents (type: {type(incidents_data)})")
+                            
                             # Convertir au format attendu par l'interface
                             incidents = []
                             for inc in incidents_data:
@@ -2629,19 +2769,52 @@ def main():
                                 })
                             print(f"✅ Incidents récupérés via Incident Manager Service: {len(incidents)}")
                         else:
-                            print(f"⚠️ Erreur Incident Manager Service: {response.status_code}")
+                            print(f"⚠️ Erreur Incident Manager Service: {response.status_code}, réponse: {response.text}")
                             # Fallback sur DB
                             incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
+                    except requests.exceptions.ConnectionError as e:
+                        print(f"❌ Erreur de connexion au service Incident Manager: {e}")
+                        st.warning(f"Impossible de se connecter au service Incident Manager ({INCIDENT_MANAGER_SERVICE_URL})")
+                        # Fallback sur DB
+                        incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
                     except Exception as e:
                         print(f"⚠️ Erreur avec Incident Manager Service, fallback DB: {e}")
+                        import traceback
+                        traceback.print_exc()
                         incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
                 else:
+                    print(f"⚠️ Service Incident Manager non disponible")
+                    st.warning("Le service Incident Manager n'est pas accessible. Utilisation de la base de données.")
                     # Service non disponible, utiliser DB directement
                     incidents = db.get_all_incidents() if (db and hasattr(db, 'get_all_incidents')) else []
                 
+                # Bouton pour rafraîchir la liste
+                col_refresh1, col_refresh2 = st.columns([1, 4])
+                with col_refresh1:
+                    if st.button("🔄 Rafraîchir", key="refresh_incidents"):
+                        st.rerun()
+                
                 # Debug: Afficher le nombre total d'incidents récupérés
                 if incidents:
-                    st.info(f"Total d'incidents récupérés: {len(incidents)}")
+                    st.success(f"Total d'incidents récupérés: {len(incidents)}")
+                else:
+                    st.info("Aucun incident trouvé. Les incidents créés lors des simulations apparaîtront ici.")
+                    # Afficher des informations de débogage
+                    with st.expander("Informations de débogage", expanded=False):
+                        st.write(f"Service Incident Manager disponible: {service_available}")
+                        st.write(f"URL du service: {INCIDENT_MANAGER_SERVICE_URL}")
+                        if service_available:
+                            try:
+                                health_response = requests.get(f"{INCIDENT_MANAGER_SERVICE_URL}/health", timeout=2)
+                                if health_response.status_code == 200:
+                                    health_data = health_response.json()
+                                    st.write(f"Statut du service: {health_data.get('status')}")
+                                    st.write(f"Nombre d'incidents dans le service: {health_data.get('incidents_count', 0)}")
+                                    st.write(f"Incidents ouverts: {health_data.get('open_incidents', 0)}")
+                                else:
+                                    st.write(f"Erreur health check: {health_response.status_code}")
+                            except Exception as e:
+                                st.write(f"Erreur lors du health check: {e}")
                 
                 if incidents:
                     # Filtrer par zone
@@ -2757,7 +2930,6 @@ def main():
                                         
                                         # Envoyer une notification
                                         try:
-                                            import requests
                                             notification_data = {
                                                 "zone_name": zone_name,
                                                 "message": f"Incident signalé: {description[:100]}...",
@@ -3037,6 +3209,218 @@ def main():
                                         import traceback
                                         with st.expander("Détails de l'erreur"):
                                             st.code(traceback.format_exc())
+    
+    elif page == "Quality Analysis":
+        st.markdown('<h1 class="page-header">Analyse de Qualité d\'Eau</h1>', unsafe_allow_html=True)
+        st.markdown("""
+        <div class="info-box">
+            <p style="margin: 0; font-size: 1.05rem; line-height: 1.6;">
+            <strong>Instructions:</strong> Analysez la qualité de l'eau avec des statistiques détaillées, détection d'anomalies et recommandations.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+        
+        if not check_quality_analysis_service():
+            st.warning("Le service Quality Analysis n'est pas accessible.")
+            st.info("""
+            **Pour démarrer le service:**
+            
+            1. **Manuellement (depuis le dossier water/):**
+               ```bash
+               cd services/quality-analysis
+               python main.py
+               ```
+            
+            2. **Ou avec Docker (depuis le dossier water/):**
+               ```bash
+               docker-compose -f docker-compose.microservices.yml up quality-analysis
+               ```
+            """)
+        else:
+            st.info("Service Quality Analysis disponible")
+            
+            # Formulaire pour l'analyse
+            with st.form("analyze_quality_form"):
+                st.markdown('<h2 style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Paramètres d\'Analyse</h2>', unsafe_allow_html=True)
+                
+                if db:
+                    zones_df = db.get_all_zones()
+                    if not zones_df.empty:
+                        zone_options = ['Toutes les zones'] + zones_df['zone_name'].tolist()
+                        selected_zone = st.selectbox("Zone à analyser", zone_options)
+                        zone_name = None if selected_zone == 'Toutes les zones' else selected_zone
+                    else:
+                        zone_name = None
+                else:
+                    zone_name = st.text_input("Nom de la zone (optionnel)", placeholder="ex: Zone 1")
+                    if zone_name.strip() == "":
+                        zone_name = None
+                
+                days = st.slider("Période d'analyse (jours)", 1, 90, 7)
+                include_anomalies = st.checkbox("Inclure la détection d'anomalies", value=True)
+                
+                submit_button = st.form_submit_button("Analyser la Qualité", type="primary", use_container_width=True)
+                
+                if submit_button:
+                    try:
+                        payload = {
+                            "zone_name": zone_name,
+                            "days": days,
+                            "include_anomalies": include_anomalies
+                        }
+                        
+                        with st.spinner("Analyse en cours..."):
+                            response = requests.post(
+                                f"{QUALITY_ANALYSIS_SERVICE_URL}/api/analyze",
+                                json=payload,
+                                timeout=30
+                            )
+                        
+                        if response.status_code == 200:
+                            # Vérifier que la réponse est du JSON valide
+                            try:
+                                result = response.json()
+                            except (ValueError, requests.exceptions.JSONDecodeError) as e:
+                                st.error(f"Erreur: La réponse du service n'est pas du JSON valide")
+                                st.info(f"Code de statut: {response.status_code}")
+                                with st.expander("Réponse brute du service"):
+                                    st.text(response.text[:1000] if response.text else "Réponse vide")
+                                st.stop()
+                            
+                            st.info("Analyse terminée avec succès")
+                            
+                            # Afficher le score global (protéger contre None)
+                            overall_score = _safe_float(result.get('overall_quality_score', 0))
+                            total_points = _safe_int(result.get('total_data_points', 0))
+                            period = result.get('period') or ''
+                            
+                            st.markdown(f'<h3 style="font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Résumé de l\'Analyse</h3>', unsafe_allow_html=True)
+                            
+                            col1, col2, col3 = st.columns(3)
+                            with col1:
+                                st.metric("Score Global", f"{overall_score:.1f}%", 
+                                         delta=("Excellent" if overall_score >= 80 else ("Bon" if overall_score >= 60 else "À améliorer")))
+                            with col2:
+                                st.metric("Points de Données", f"{total_points:,}")
+                            with col3:
+                                st.metric("Période", period)
+                            
+                            # Afficher les statistiques par paramètre
+                            st.markdown(f'<h3 style="font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Statistiques par Paramètre</h3>', unsafe_allow_html=True)
+                            
+                            stats = result.get('statistical_analysis', [])
+                            if stats:
+                                # pandas est déjà importé globalement en haut du fichier
+                                stats_data = []
+                                for stat in stats:
+                                    stats_data.append({
+                                        'Paramètre': stat.get('parameter'),
+                                        'Moyenne': f"{_safe_float(stat.get('mean', 0)):.2f}",
+                                        'Médiane': f"{_safe_float(stat.get('median', 0)):.2f}",
+                                        'Écart-type': f"{_safe_float(stat.get('std_dev', 0)):.2f}",
+                                        'Min': f"{_safe_float(stat.get('min', 0)):.2f}",
+                                        'Max': f"{_safe_float(stat.get('max', 0)):.2f}",
+                                        'Dans la plage (%)': f"{_safe_float(stat.get('within_range', 0)):.1f}%"
+                                    })
+                                
+                                df_stats = pd.DataFrame(stats_data)
+                                st.dataframe(df_stats, use_container_width=True)
+                            
+                            # Détection d'anomalies
+                            if include_anomalies:
+                                anomaly_detection = result.get('anomaly_detection')
+                                if anomaly_detection:
+                                    st.markdown(f'<h3 style="font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Détection d\'Anomalies</h3>', unsafe_allow_html=True)
+                                    
+                                    anomalies_detected = _safe_int(anomaly_detection.get('anomalies_detected', 0))
+                                    total_points = _safe_int(anomaly_detection.get('total_points', 0))
+                                    anomaly_rate = _safe_float(anomaly_detection.get('anomaly_rate', 0))
+                                    
+                                    col1, col2 = st.columns(2)
+                                    with col1:
+                                        st.metric("Anomalies Détectées", f"{anomalies_detected}", 
+                                                 delta=f"{anomaly_rate:.1f}% du total")
+                                    with col2:
+                                        st.metric("Taux d'Anomalies", f"{anomaly_rate:.1f}%",
+                                                 delta=("Élevé" if anomaly_rate > 10 else ("Modéré" if anomaly_rate > 5 else "Faible")))
+                                    
+                                    if anomalies_detected > 0:
+                                        st.warning(f"⚠️ {anomalies_detected} anomalies détectées sur {total_points} points de données")
+                            
+                            # Moyennes quotidiennes de qualité
+                            daily_averages = result.get('daily_averages', [])
+                            if daily_averages:
+                                st.markdown(f'<h3 style="font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Moyenne de Qualité par Jour</h3>', unsafe_allow_html=True)
+                                
+                                # pandas est déjà importé globalement en haut du fichier
+                                # Créer un DataFrame pour les moyennes quotidiennes
+                                daily_data = []
+                                for daily in daily_averages:
+                                    daily_data.append({
+                                        'Date': daily.get('date'),
+                                        'Score de Qualité (%)': f"{daily.get('quality_score', 0):.1f}",
+                                        'Nombre de Points': daily.get('data_points_count', 0)
+                                    })
+                                
+                                df_daily = pd.DataFrame(daily_data)
+                                st.dataframe(df_daily, use_container_width=True)
+                                
+                                # Graphique de l'évolution de la qualité
+                                if len(daily_averages) > 1:
+                                    chart_data = pd.DataFrame({
+                                        'Date': [d.get('date') for d in daily_averages],
+                                        'Score de Qualité (%)': [d.get('quality_score', 0) for d in daily_averages]
+                                    })
+                                    chart_data['Date'] = pd.to_datetime(chart_data['Date'])
+                                    chart_data = chart_data.set_index('Date')
+                                    
+                                    st.line_chart(chart_data, use_container_width=True)
+                            
+                            # Recommandations
+                            recommendations = result.get('recommendations', [])
+                            if recommendations:
+                                st.markdown(f'<h3 style="font-size: 1.3rem; font-weight: 600; color: #2d3748; margin: 1.5rem 0 1rem 0;">Recommandations</h3>', unsafe_allow_html=True)
+                                
+                                for i, rec in enumerate(recommendations, 1):
+                                    rec_lower = rec.lower()
+                                    # Prioritise warnings if the recommendation mentions model issues, anomalies or explicit warnings
+                                    if ("non-potable" in rec_lower or "non potable" in rec_lower or "investigation" in rec_lower
+                                        or "model prediction" in rec_lower or "taux d'anomalies" in rec_lower or rec_lower.startswith("avertissement")):
+                                        st.warning(f"{i}. {rec}")
+                                    elif ("action corrective" in rec_lower or "en dessous" in rec_lower or "au-dessus" in rec_lower):
+                                        st.info(f"{i}. {rec}")
+                                    else:
+                                        st.info(f"{i}. {rec}")
+                        else:
+                            # Gérer les réponses non-JSON
+                            try:
+                                error_detail = response.json().get('detail', 'Erreur inconnue')
+                            except (ValueError, requests.exceptions.JSONDecodeError):
+                                # Si la réponse n'est pas du JSON, afficher le texte brut
+                                error_text = response.text[:500] if response.text else "Réponse vide"
+                                error_detail = f"Erreur HTTP {response.status_code}: {error_text}"
+                            
+                            st.error(f"Erreur lors de l'analyse: {error_detail}")
+                            st.info(f"Code de statut: {response.status_code}")
+                            if response.text:
+                                with st.expander("Réponse complète du service"):
+                                    st.text(response.text[:1000])
+                    except requests.exceptions.ConnectionError:
+                        st.error(f"Impossible de se connecter au service Quality Analysis ({QUALITY_ANALYSIS_SERVICE_URL})")
+                        st.info("Vérifiez que le service est démarré et accessible.")
+                    except requests.exceptions.JSONDecodeError as e:
+                        st.error(f"Erreur: La réponse du service n'est pas du JSON valide")
+                        st.info(f"Détails: {str(e)}")
+                        with st.expander("Réponse brute du service"):
+                            try:
+                                st.text(response.text[:1000] if 'response' in locals() else "Aucune réponse disponible")
+                            except:
+                                st.text("Impossible d'afficher la réponse")
+                    except Exception as e:
+                        st.error(f"Erreur: {str(e)}")
+                        import traceback
+                        with st.expander("Détails de l'erreur"):
+                            st.code(traceback.format_exc())
 
 
 try:
